@@ -6,9 +6,12 @@ settings page is checked offline, the device-code request is not made.
 """
 import argparse
 import json
-import selectors
+import os
+import queue
 import subprocess
+import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -22,7 +25,7 @@ with tempfile.TemporaryDirectory(prefix="chilpa-tidal-smoke-") as temporary:
     data.mkdir()
     cache.mkdir()
     if args.direct:
-        command = [str(folder / "plugin")]
+        command = [str(folder / ("plugin.exe" if sys.platform == "win32" else "plugin"))]
     else:
         command = ["/usr/bin/bwrap", "--unshare-all", "--share-net", "--die-with-parent", "--new-session", "--cap-drop", "ALL",
             "--ro-bind", "/usr", "/usr", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64", "--symlink", "usr/bin", "/bin",
@@ -34,9 +37,14 @@ with tempfile.TemporaryDirectory(prefix="chilpa-tidal-smoke-") as temporary:
             "--chdir", "/data", "--clearenv", "--setenv", "PATH", "/usr/bin", "--setenv", "HOME", "/data", "--setenv", "XDG_CACHE_HOME", "/cache",
             "--", "/usr/bin/prlimit", "--as=2147483648", "--nofile=256", "--core=0", "--", "/plugin/plugin"]
     started = time.monotonic()
-    process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env={})
-    selector = selectors.DefaultSelector()
-    selector.register(process.stdout, selectors.EVENT_READ)
+    # Windows needs SYSTEMROOT to start a process; elsewhere the plugin gets no environment.
+    environment = {"SYSTEMROOT": os.environ["SYSTEMROOT"]} if sys.platform == "win32" else {}
+    process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                               encoding="utf-8", env=environment)
+    # Pipes cannot be polled on Windows, so a thread hands each answer line over.
+    lines = queue.Queue()
+    threading.Thread(target=lambda: [lines.put(line) for line in iter(process.stdout.readline, "")] + [lines.put("")],
+                     daemon=True).start()
     serial = 0
 
     def call(method, params=None):
@@ -44,9 +52,10 @@ with tempfile.TemporaryDirectory(prefix="chilpa-tidal-smoke-") as temporary:
         serial += 1
         process.stdin.write(json.dumps({"jsonrpc": "2.0", "id": serial, "method": method, "params": params or {}}) + "\n")
         process.stdin.flush()
-        if not selector.select(20):
-            raise AssertionError("Plugin did not answer in time")
-        line = process.stdout.readline()
+        try:
+            line = lines.get(timeout=20)
+        except queue.Empty:
+            raise AssertionError("Plugin did not answer in time") from None
         if not line:
             raise AssertionError("Plugin ended: " + process.stderr.read(2000))
         answer = json.loads(line)
