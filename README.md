@@ -1,7 +1,9 @@
 # Tidal for Chilpa
 
-This update targets **Chilpa 0.1.3** and its matching plugin contracts.
-Release and catalog publication are pending that host release.
+Version 0.2.7 works with Chilpa 0.1.3 and later. Packages exist for Linux
+(x86_64 and arm64), macOS (Apple Silicon and Intel) and Windows (x86_64); the
+Windows package needs Chilpa 0.1.4 or later. Each package is loaded in the
+released Chilpa 0.1.4 on its own platform before it ships.
 
 This third-party plugin is maintained by [vicrodh](https://github.com/vicrodh)
 independently of Tidal. It is a single native executable that Chilpa runs as a
