@@ -26,6 +26,11 @@ impl Plugin {
         for (name, value) in variables {
             command.env(name, value);
         }
+        // Windows cannot initialize its network stack without SYSTEMROOT.
+        #[cfg(windows)]
+        if let Some(system_root) = std::env::var_os("SYSTEMROOT") {
+            command.env("SYSTEMROOT", system_root);
+        }
         let mut child = command.spawn().unwrap();
         let output = BufReader::new(child.stdout.take().unwrap());
         Plugin { child, output, serial: 0 }
