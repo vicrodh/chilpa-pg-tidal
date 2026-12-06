@@ -1,0 +1,208 @@
+#!/usr/bin/env python3
+"""Load the exact plugin package in a released Chilpa, in a disposable profile.
+
+The package is unpacked the way the host's installer unpacks it, approved
+for what its manifest asks, and the host is started offscreen with every
+folder pointed at a temporary profile. The check passes when the host keeps
+the package's own worker running and its log reports no interface failure.
+Nothing plays, no account is used and the real profile is never read.
+"""
+import argparse
+import csv
+import hashlib
+import io
+import json
+import os
+from pathlib import Path, PurePosixPath
+import platform
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import zipfile
+
+FAILURES = ("QQmlApplicationEngine failed", "is not a type", "SMOKE FAIL", "panicked at")
+WORKERS = {"plugin", "plugin.exe"}
+
+
+def processes():
+    """(pid, parent pid, executable name) for every process this user can see."""
+    if sys.platform == "win32":
+        listing = subprocess.check_output(["powershell", "-NoProfile", "-Command",
+            "Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name | ConvertTo-Csv -NoTypeInformation"],
+            text=True)
+        return [(int(row["ProcessId"]), int(row["ParentProcessId"]), row["Name"])
+                for row in csv.DictReader(io.StringIO(listing))]
+    if sys.platform.startswith("linux"):
+        table = []
+        for entry in Path("/proc").iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                stat = (entry / "stat").read_text()
+            except OSError:
+                continue
+            name = stat[stat.index("(") + 1:stat.rindex(")")]
+            parent = int(stat[stat.rindex(")") + 2:].split()[1])
+            table.append((int(entry.name), parent, name))
+        return table
+    listing = subprocess.check_output(["/bin/ps", "-axo", "pid=,ppid=,comm="], text=True)
+    return [(int(fields[0]), int(fields[1]), fields[2]) for fields in
+            (line.strip().split(None, 2) for line in listing.splitlines()) if len(fields) == 3]
+
+
+def descendants(root):
+    table = processes()
+    found, frontier = {}, {root}
+    while frontier:
+        children = {pid: name for pid, parent, name in table if parent in frontier and pid not in found}
+        found.update(children)
+        frontier = set(children)
+    return found
+
+
+def install(package, plugins):
+    """Unpack as the host's installer does: paths kept, executable bit kept."""
+    with zipfile.ZipFile(package) as archive:
+        manifest = json.loads(archive.read("manifest.json"))
+        folder = plugins / manifest["id"]
+        for member in archive.infolist():
+            relative = PurePosixPath(member.filename)
+            if member.is_dir():
+                continue
+            assert not relative.is_absolute() and ".." not in relative.parts, member.filename
+            target = folder.joinpath(*relative.parts)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(archive.read(member))
+            if (member.external_attr >> 16) & 0o111:
+                target.chmod(0o755)
+    approval = {key: manifest.get(key) for key in ("kind", "runtime", "capabilities", "auth")}
+    (plugins / "approvals.json").write_text(json.dumps({manifest["id"]: approval}))
+    return manifest, folder
+
+
+def kill(pid, force):
+    if sys.platform == "win32":
+        subprocess.run(["taskkill", *(["/F"] if force else []), "/PID", str(pid)], capture_output=True)
+        return
+    try:
+        os.kill(pid, 9 if force else 15)
+    except ProcessLookupError:
+        pass
+
+
+def stop(launcher, started):
+    """Ends the host, then anything it started that is still the same process."""
+    hosts = [pid for pid, name in started.items() if Path(name).name.lower().startswith("chilpa-qt")]
+    for pid in hosts or [launcher.pid]:
+        kill(pid, sys.platform == "win32")
+    try:
+        launcher.wait(timeout=20)
+    except subprocess.TimeoutExpired:
+        kill(launcher.pid, True)
+        launcher.wait()
+    alive = {pid: name for pid, _, name in processes()}
+    for pid, name in started.items():
+        if alive.get(pid) == name:
+            kill(pid, True)
+
+
+def private_bus(folder):
+    """A session bus with no service folders, so nothing desktop-side starts on it."""
+    config = folder / "bus.conf"
+    config.write_text('<busconfig><type>session</type><listen>unix:tmpdir=' + str(folder) +
+                      '</listen><auth>EXTERNAL</auth><policy context="default">' +
+                      '<allow send_destination="*"/><allow receive_sender="*"/>' +
+                      '<allow own="*"/></policy></busconfig>')
+    return ["dbus-run-session", "--config-file=" + str(config), "--"]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("host", type=Path,
+                        help="the released host: AppRun of the unpacked AppImage, chilpa-qt.exe or Chilpa.app/Contents/MacOS/chilpa-qt")
+    parser.add_argument("package", type=Path)
+    parser.add_argument("--report", type=Path, help="write the validation report here")
+    parser.add_argument("--host-manifest", type=Path, help="the release's MANIFEST.json, recorded in the report")
+    parser.add_argument("--platform", help="the package's platform key, recorded in the report")
+    parser.add_argument("--wait", type=float, default=90, help="seconds to wait for the worker")
+    parser.add_argument("--hold", type=float, default=10, help="seconds the worker must stay up")
+    options = parser.parse_args()
+    package_sha256 = hashlib.sha256(options.package.read_bytes()).hexdigest()
+    with tempfile.TemporaryDirectory(prefix="chilpa-host-check-") as temporary:
+        profile = Path(temporary).resolve()
+        for name in ("config", "cache", "runtime", "data/chilpa/plugins", "home"):
+            (profile / name).mkdir(parents=True, exist_ok=True)
+        (profile / "runtime").chmod(0o700)
+        manifest, folder = install(options.package, profile / "data/chilpa/plugins")
+        worker = folder / ("plugin.exe" if sys.platform == "win32" else "plugin")
+        worker_sha256 = hashlib.sha256(worker.read_bytes()).hexdigest()
+        environment = dict(os.environ, XDG_CONFIG_HOME=str(profile / "config"), XDG_CACHE_HOME=str(profile / "cache"),
+            XDG_DATA_HOME=str(profile / "data"), XDG_RUNTIME_DIR=str(profile / "runtime"),
+            CHILPA_RENDERER="software", CHILPA_SECOND_INSTANCE="1")
+        # The Windows build ships only its native platform plugin; elsewhere no window is created.
+        display = "windows" if sys.platform == "win32" else "offscreen"
+        environment["QT_QPA_PLATFORM"] = display
+        # Nothing this run starts may reach the desktop it runs on.
+        for name in ("DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS"):
+            environment.pop(name, None)
+        launcher_prefix = []
+        if sys.platform.startswith("linux"):
+            # The bus socket needs a short path; CHILPA_CHECK_BUS_DIR names a short base.
+            bus_folder = Path(tempfile.mkdtemp(prefix="chb", dir=os.environ.get("CHILPA_CHECK_BUS_DIR")))
+            launcher_prefix = private_bus(bus_folder)
+        log_path = profile / "host.log"
+        workers, started = {}, {}
+        with log_path.open("w", encoding="utf-8", errors="replace") as log:
+            launcher = subprocess.Popen([*launcher_prefix, str(options.host.resolve())], env=environment, stdout=log,
+                                        stderr=subprocess.STDOUT, cwd=profile / "home")
+            try:
+                deadline = time.monotonic() + options.wait
+                while time.monotonic() < deadline and not workers and launcher.poll() is None:
+                    started.update(descendants(launcher.pid))
+                    workers = {pid: name for pid, name in started.items() if Path(name).name.lower() in WORKERS}
+                    time.sleep(0.5)
+                held = bool(workers) and launcher.poll() is None
+                if held:
+                    time.sleep(options.hold)
+                    alive = descendants(launcher.pid)
+                    started.update(alive)
+                    held = launcher.poll() is None and any(pid in alive for pid in workers)
+            finally:
+                started.update(descendants(launcher.pid) if launcher.poll() is None else {})
+                stop(launcher, started)
+        if launcher_prefix:
+            shutil.rmtree(bus_folder, ignore_errors=True)
+        text = log_path.read_text(encoding="utf-8", errors="replace")
+        failures = [failure for failure in FAILURES if failure in text]
+        unchanged = hashlib.sha256(worker.read_bytes()).hexdigest() == worker_sha256
+        passed = held and not failures and unchanged
+        if not passed:
+            sys.stderr.write(text[-6000:] + "\n")
+    host_manifest = json.loads(options.host_manifest.read_text()) if options.host_manifest else {}
+    report = {
+        "plugin": manifest["id"], "version": manifest["version"],
+        "platform": options.platform or host_manifest.get("platform"),
+        "status": "passed" if passed else "failed",
+        "package": {"file": options.package.name, "sha256": package_sha256},
+        "host": {"version": host_manifest.get("version"), "source_commit": host_manifest.get("source_commit"),
+                 "platform": host_manifest.get("platform"), "binary_sha256": host_manifest.get("binary_sha256"),
+                 "system": f"{platform.system()} {platform.release()} {platform.machine()}",
+                 "display": display, "profile": "disposable", "exact_package_installed": True,
+                 "approval": "pre-approved for what the manifest asks"},
+        "checks": ["host starts with the package installed", "host starts the package's worker",
+                   f"worker stays running for {options.hold:g} s", "installed worker unchanged",
+                   "no interface failure in the host log"],
+        "results": {"worker_started": bool(workers), "worker_held": held, "worker_unchanged": unchanged,
+                    "log_failures": failures},
+        "physical_audio_used": False, "live_account_used": False, "real_profile_modified": False,
+    }
+    if options.report:
+        options.report.write_text(json.dumps(report, indent=2) + "\n")
+    print(json.dumps(report["results"] | {"plugin": manifest["id"], "status": report["status"]}))
+    raise SystemExit(0 if passed else 1)
+
+
+if __name__ == "__main__":
+    main()
