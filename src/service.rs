@@ -134,12 +134,19 @@ impl Service {
                     params["action"] = json!("favorite");
                 }
                 let result = self.playlists.action(&params);
-                if str_at(&params, "action") != "playlist.search" {
-                    self.cache.clear();
-                    if str_at(&params, "action") == "favorite" && result.is_ok() {
-                        self.favorites.changed(str_at(&params, "ref"), at(&params, "on") == &json!(true));
-                    } else {
-                        self.favorites.clear();
+                match invalidation(str_at(&params, "action")) {
+                    Invalidation::Nothing => {}
+                    kind => {
+                        if kind == Invalidation::Favorites {
+                            self.cache.remove_where(favorites_key);
+                        } else {
+                            self.cache.clear();
+                        }
+                        if str_at(&params, "action") == "favorite" && result.is_ok() {
+                            self.favorites.changed(str_at(&params, "ref"), at(&params, "on") == &json!(true));
+                        } else {
+                            self.favorites.clear();
+                        }
                     }
                 }
                 return result;
@@ -178,5 +185,42 @@ impl Service {
     pub fn close(&self) {
         self.reports.close();
         self.streams.close();
+    }
+}
+
+/// What an action leaves stale in the page cache.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum Invalidation {
+    Everything,
+    Favorites,
+    Nothing,
+}
+
+fn invalidation(action: &str) -> Invalidation {
+    match action {
+        "playlist.search" => Invalidation::Nothing,
+        "favorite" => Invalidation::Favorites,
+        _ => Invalidation::Everything,
+    }
+}
+
+/// Cache keys a favorite changes: the user's favorites listings, and the v2
+/// collection listing that a favorited playlist also lands in.
+fn favorites_key(key: &str) -> bool {
+    key.contains("/favorites") || key.contains("my-collection")
+}
+
+#[cfg(test)]
+mod invalidation_tests {
+    use super::*;
+
+    #[test]
+    fn a_favorite_keeps_cached_pages() {
+        assert_eq!(invalidation("favorite"), Invalidation::Favorites);
+        assert_eq!(invalidation("playlist.search"), Invalidation::Nothing);
+        assert_eq!(invalidation("playlist.create"), Invalidation::Everything);
+        assert!(favorites_key("u/users/7/favorites/albums"));
+        assert!(favorites_key("v2/my-collection/playlists/folders"));
+        assert!(!favorites_key("u/albums/9"));
     }
 }
