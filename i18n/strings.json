@@ -107,15 +107,6 @@
   "ja": "アルバム",
   "nl": "Albums"
  },
- "Appears": {
-  "es": "Aparece en",
-  "de": "Erscheint auf",
-  "fr": "Apparaît sur",
-  "pt": "Participações",
-  "ru": "Участие в релизах",
-  "ja": "参加作品",
-  "nl": "Te horen op"
- },
  "Appears on": {
   "es": "Aparece en",
   "de": "Erscheint auf",
@@ -457,15 +448,6 @@
   "ru": "Похожие исполнители",
   "ja": "類似アーティスト",
   "nl": "Vergelijkbare artiesten"
- },
- "Singles": {
-  "es": "Sencillos",
-  "de": "Singles",
-  "fr": "Singles",
-  "pt": "Singles",
-  "ru": "Синглы",
-  "ja": "シングル",
-  "nl": "Singles"
  },
  "Staff Picks": {
   "es": "Selección editorial",
@@ -1195,5 +1177,32 @@
   "ru": "Tidal не вернул сведения об учётной записи и стране.",
   "ja": "Tidalからアカウントと国の情報が返されませんでした。",
   "nl": "Tidal heeft de account- en landgegevens niet teruggegeven."
+ },
+ "Sign in to Tidal first.": {
+  "es": "Primero inicia sesión en Tidal.",
+  "de": "Melde dich zuerst bei Tidal an.",
+  "fr": "Connectez-vous d'abord à Tidal.",
+  "pt": "Entre no Tidal primeiro.",
+  "ru": "Сначала войдите в Tidal.",
+  "ja": "先にTidalにログインしてください。",
+  "nl": "Log eerst in bij Tidal."
+ },
+ "New releases": {
+  "es": "Nuevos lanzamientos",
+  "de": "Neuerscheinungen",
+  "fr": "Nouveautés",
+  "pt": "Lançamentos",
+  "ru": "Новые релизы",
+  "ja": "新着リリース",
+  "nl": "Nieuwe releases"
+ },
+ "The library copy could not be opened.": {
+  "es": "No se pudo abrir la copia de la biblioteca.",
+  "de": "Die Kopie der Bibliothek konnte nicht geöffnet werden.",
+  "fr": "La copie de la bibliothèque n'a pas pu être ouverte.",
+  "pt": "Não foi possível abrir a cópia da biblioteca.",
+  "ru": "Не удалось открыть копию библиотеки.",
+  "ja": "ライブラリのコピーを開けませんでした。",
+  "nl": "De kopie van de bibliotheek kon niet worden geopend."
  }
 }
