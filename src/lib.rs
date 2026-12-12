@@ -16,6 +16,7 @@ pub mod json;
 pub mod library;
 pub mod links;
 pub mod lyrics;
+pub mod playlist_items;
 pub mod playlists;
 pub mod recommendations;
 pub mod reporting;

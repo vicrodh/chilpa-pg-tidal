@@ -33,6 +33,11 @@ impl Playlists {
         let _writing = self.lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if ["folder.create", "folder.rename", "playlist.folder"].contains(&action) {
             let result = folder_action(&self.client, params)?;
+            if action == "playlist.folder" {
+                if let Ok((_, key)) = reference(str_at(params, "ref"), Some("playlist")) {
+                    self.catalog.forget_playlist(&key);
+                }
+            }
             self.catalog.cache.clear();
             return Ok(result);
         }
@@ -51,11 +56,21 @@ impl Playlists {
         if text(at(at(&raw, "creator"), "id")) != self.client.user() || at(&raw, "type").as_str() == Some("EDITORIAL") {
             return Err(Failure::new("Only your own playlists can be edited."));
         }
+        let edited = self.edit(action, &key, params);
+        // Every edit forgets the playlist's kept tracks, even one that failed
+        // partway, since it may have changed them all the same.
+        self.catalog.forget_playlist(&key);
+        edited?;
+        Ok(json!({"changed_refs": [reference_text]}))
+    }
+
+    /// Writes one edit to the user's own playlist `key`.
+    fn edit(&self, action: &str, key: &str, params: &Value) -> Result<()> {
         let path = format!("playlists/{key}");
         match action {
             "playlist.update" => {
                 self.write(&path, "POST", Some(json!({"title": title(params)?, "description": text(at(params, "description"))})), None)?;
-                self.visibility(&key, truthy(at(params, "public")))?;
+                self.visibility(key, truthy(at(params, "public")))?;
             }
             "playlist.delete" => {
                 self.write(&path, "DELETE", None, None)?;
@@ -92,7 +107,7 @@ impl Playlists {
             }
             _ => return Err(Failure::invalid("Unknown playlist action.")),
         }
-        Ok(json!({"changed_refs": [reference_text]}))
+        Ok(())
     }
 
     fn visibility(&self, key: &str, public: bool) -> Result<()> {
@@ -128,7 +143,10 @@ impl Playlists {
             }
             Ok(())
         };
-        if finish().is_err() {
+        let finished = finish();
+        // Like every playlist an action writes, the new one is read afresh.
+        self.catalog.forget_playlist(&key);
+        if finished.is_err() {
             self.catalog.cache.clear();
             return Err(Failure::new(format!("Playlist {key} was created, but not all changes completed. Refresh your library and inspect it before retrying.")));
         }

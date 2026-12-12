@@ -7,6 +7,7 @@ use crate::folders::collection as folder_collection;
 use crate::i18n::{tr, tr_with};
 use crate::items::{card, header_card, ident, reference, shelf, unbox};
 use crate::json::{at, dumps_spaced, first, fold, int_at, list_at, param_int, quote_all, sha256_hex, str_at, text, truthy, unquote};
+use crate::playlist_items::PlaylistItems;
 use crate::state::{Cache, Failure, Result};
 use serde_json::{json, Map, Value};
 use std::sync::{Arc, Mutex};
@@ -43,6 +44,8 @@ pub struct Catalog {
     subtabs: std::sync::atomic::AtomicBool,
     /// Whether the host opens the plugin's own collection pages and sidebar tree.
     collections: std::sync::atomic::AtomicBool,
+    /// Playlist tracks, kept while their playlist has not changed.
+    playlist_items: PlaylistItems,
 }
 
 /// Cache name of the Library playlists snapshot. It carries "my-collection"
@@ -61,7 +64,38 @@ fn values(rows: &Value) -> Vec<Value> {
 impl Catalog {
     pub fn new(client: Arc<Client>, cache: Arc<Cache>, credits: Option<Arc<Credits>>) -> Catalog {
         Catalog { client, cache, credits, locale: Mutex::new("en_US".into()), subtabs: Default::default(),
-            collections: Default::default() }
+            collections: Default::default(), playlist_items: PlaylistItems::default() }
+    }
+
+    /// The name the playlist store gives a playlist of the signed-in user,
+    /// the same when reading and when forgetting it. It is also the name of
+    /// the playlist's tracks in the five-minute cache, which adds the version
+    /// when there is one.
+    fn playlist_items_key(&self, key: &str) -> String {
+        cache_key(&[&self.client.user(), "playlist-tracks", key])
+    }
+
+    /// Drops what is kept of a playlist the user just edited: its tracks in
+    /// the store and their five-minute copies, whatever their version.
+    pub fn forget_playlist(&self, key: &str) {
+        let name = self.playlist_items_key(key);
+        let versions = format!("{name}\u{1f}");
+        self.cache.remove_where(|cached| cached == name || cached.starts_with(&versions));
+        self.playlist_items.forget(&name);
+    }
+
+    /// The version of a playlist: its last update, or its ETag when the
+    /// metadata `raw` carries none. Empty when there is neither, and then its
+    /// tracks are not kept.
+    fn playlist_version(&self, key: &str, raw: &Value) -> String {
+        let updated = text(at(unbox(raw), "lastUpdated"));
+        if !updated.is_empty() {
+            return updated;
+        }
+        let path = format!("playlists/{key}");
+        self.cache.get(&cache_key(&[&self.client.user(), "playlist-etag", key]), || {
+            self.client.request(&path, &json!({}), "GET", None, None, false, None).map(|(_, etag)| json!(etag))
+        }).map(|etag| text(&etag)).unwrap_or_default()
     }
 
     pub fn set_locale(&self, locale: &str) {
@@ -318,8 +352,17 @@ impl Catalog {
         if kind != "playlist" {
             return Err(Failure::invalid("Invalid playlist reference."));
         }
+        // The metadata comes first: tracks read after it are never older than the version they are kept under.
         let raw = self.get(&format!("playlists/{key}"), &json!({}))?;
-        let entries = self.all_cached("playlist-tracks", &key, &format!("playlists/{key}/items"))?;
+        let updated = self.playlist_version(&key, &raw);
+        // The tracks come through the five-minute cache as before, so a playlist the store
+        // cannot keep (too long, or without a version) reads as it always did. A versioned
+        // copy there is named by its version, so a copy of an older version is never kept
+        // under a newer one.
+        let cached = if updated.is_empty() { key.clone() } else { cache_key(&[&key, &updated]) };
+        let path = format!("playlists/{key}/items");
+        let entries = self.playlist_items.get(&self.playlist_items_key(&key), &updated,
+            || self.all_cached("playlist-tracks", &cached, &path))?;
         // Bind occurrence identity to a snapshot. API writes use indices, never song IDs.
         let snapshot = snapshot_id(&entries);
         let mut rows = Vec::new();
@@ -1138,6 +1181,70 @@ mod tests {
         let radio = catalog.playlist(&json!({"ref": "radio:track:7"})).unwrap();
         assert_eq!(radio["total"], 2);
         assert_eq!(radio["tracks"][0]["ref"], "track:50");
+    }
+
+    /// The `metadata` of playlist P in the cache, and its one track kept under the version `kept`.
+    fn answer_playlist(catalog: &Catalog, metadata: Value, kept: &str) {
+        answer(catalog, "playlists/P", json!({}), metadata);
+        let entries = vec![json!({"type": "track", "item": {"id": 7, "title": "Song", "duration": 200}})];
+        catalog.playlist_items.get(&catalog.playlist_items_key("P"), kept, || Ok(entries)).unwrap();
+    }
+
+    #[test]
+    fn a_playlist_downloads_its_tracks_again_only_when_it_changed() {
+        let (_folder, catalog) = offline_catalog();
+        let stamp = "2026-12-01T10:00:00.000+0000";
+        answer_playlist(&catalog, json!({"uuid": "P", "title": "Mine", "lastUpdated": stamp}), stamp);
+        let page = catalog.playlist(&json!({"ref": "playlist:P"})).unwrap();
+        assert_eq!(page["total"], 1, "the kept tracks answer without the network");
+        assert!(page["tracks"][0]["ref"].as_str().unwrap().starts_with("track:7@playlist:P@entry:"));
+        let copy = || -> Result<Value> { Ok(json!([{"type": "track", "item": {"id": 7, "title": "Song", "duration": 200}}])) };
+        catalog.cache.get(&cache_key(&["", "playlist-tracks", "P", stamp]), copy).unwrap();
+        catalog.forget_playlist("P");
+        assert!(catalog.playlist(&json!({"ref": "playlist:P"})).is_err(),
+            "after an own edit the tracks are downloaded again, from neither the store nor the five-minute copy");
+        catalog.cache.clear();
+        answer_playlist(&catalog, json!({"uuid": "P", "title": "Mine", "lastUpdated": "2026-12-02T10:00:00.000+0000"}), stamp);
+        catalog.cache.get(&cache_key(&["", "playlist-tracks", "P", stamp]), copy).unwrap();
+        assert!(catalog.playlist(&json!({"ref": "playlist:P"})).is_err(),
+            "a newer version downloads them again, even with a five-minute copy of the older one");
+    }
+
+    #[test]
+    fn a_playlist_without_a_last_update_is_kept_by_its_etag() {
+        let (_folder, catalog) = offline_catalog();
+        catalog.cache.get(&cache_key(&["", "playlist-etag", "P"]), || Ok(json!("\"v7\""))).unwrap();
+        answer_playlist(&catalog, json!({"uuid": "P", "title": "Mine"}), "\"v7\"");
+        assert_eq!(catalog.playlist(&json!({"ref": "playlist:P"})).unwrap()["total"], 1);
+    }
+
+    #[test]
+    fn a_playlist_without_a_version_reads_as_before() {
+        let (_folder, catalog) = offline_catalog();
+        // Neither a last update nor an ETag (the offline ETag read fails): today's five-minute copy answers.
+        answer(&catalog, "playlists/P", json!({}), json!({"uuid": "P", "title": "Mine"}));
+        catalog.cache.get(&cache_key(&["", "playlist-tracks", "P"]),
+            || Ok(json!([{"type": "track", "item": {"id": 7, "title": "Song", "duration": 200}}]))).unwrap();
+        assert_eq!(catalog.playlist(&json!({"ref": "playlist:P"})).unwrap()["total"], 1);
+        catalog.cache.clear();
+        answer(&catalog, "playlists/P", json!({}), json!({"uuid": "P", "title": "Mine"}));
+        assert!(catalog.playlist(&json!({"ref": "playlist:P"})).is_err(), "the store kept nothing");
+    }
+
+    #[test]
+    fn a_playlist_too_long_to_keep_reads_as_before() {
+        let (_folder, catalog) = offline_catalog();
+        let stamp = "2026-12-01T10:00:00.000+0000";
+        let metadata = json!({"uuid": "P", "title": "Long", "lastUpdated": stamp});
+        answer(&catalog, "playlists/P", json!({}), metadata.clone());
+        let entries: Vec<Value> = (0..10_001).map(|id| json!({"type": "track", "item": {"id": id, "title": "Song"}})).collect();
+        catalog.cache.get(&cache_key(&["", "playlist-tracks", "P", stamp]), || Ok(Value::Array(entries))).unwrap();
+        for _ in 0..2 {
+            assert_eq!(catalog.playlist(&json!({"ref": "playlist:P"})).unwrap()["total"], 10_001, "the five-minute copy answers");
+        }
+        catalog.cache.clear();
+        answer(&catalog, "playlists/P", json!({}), metadata);
+        assert!(catalog.playlist(&json!({"ref": "playlist:P"})).is_err(), "the store did not keep it");
     }
 
     #[test]
