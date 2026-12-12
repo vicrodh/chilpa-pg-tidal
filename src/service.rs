@@ -136,17 +136,13 @@ impl Service {
                 let result = self.playlists.action(&params);
                 match invalidation(str_at(&params, "action")) {
                     Invalidation::Nothing => {}
-                    kind => {
-                        if kind == Invalidation::Favorites {
-                            self.cache.remove_where(favorites_key);
-                        } else {
-                            self.cache.clear();
-                        }
-                        if str_at(&params, "action") == "favorite" && result.is_ok() {
-                            self.favorites.changed(str_at(&params, "ref"), at(&params, "on") == &json!(true));
-                        } else {
-                            self.favorites.clear();
-                        }
+                    Invalidation::Favorites => {
+                        self.cache.remove_where(is_favorites_key);
+                        self.settle_favorites(&params, &result);
+                    }
+                    Invalidation::Everything => {
+                        self.cache.clear();
+                        self.settle_favorites(&params, &result);
                     }
                 }
                 return result;
@@ -161,6 +157,14 @@ impl Service {
             crate::favorites::listed(&mut result, match at(params, "kind") { Value::Null => "albums", other => other.as_str().unwrap_or_default() });
         }
         Ok(result)
+    }
+
+    fn settle_favorites(&self, params: &Value, result: &Result<Value>) {
+        if str_at(params, "action") == "favorite" && result.is_ok() {
+            self.favorites.changed(str_at(params, "ref"), at(params, "on") == &json!(true));
+        } else {
+            self.favorites.clear();
+        }
     }
 
     fn resolve(&self, params: &Value) -> Result<Value> {
@@ -206,7 +210,7 @@ fn invalidation(action: &str) -> Invalidation {
 
 /// Cache keys a favorite changes: the user's favorites listings, and the v2
 /// collection listing that a favorited playlist also lands in.
-fn favorites_key(key: &str) -> bool {
+fn is_favorites_key(key: &str) -> bool {
     key.contains("/favorites") || key.contains("my-collection")
 }
 
@@ -219,8 +223,11 @@ mod invalidation_tests {
         assert_eq!(invalidation("favorite"), Invalidation::Favorites);
         assert_eq!(invalidation("playlist.search"), Invalidation::Nothing);
         assert_eq!(invalidation("playlist.create"), Invalidation::Everything);
-        assert!(favorites_key("u/users/7/favorites/albums"));
-        assert!(favorites_key("v2/my-collection/playlists/folders"));
-        assert!(!favorites_key("u/albums/9"));
+        use crate::catalog::{cache_key, PLAYLISTS_SNAPSHOT};
+        let params = json!({"limit": 50}).to_string();
+        assert!(is_favorites_key(&cache_key(&["7", PLAYLISTS_SNAPSHOT])));
+        assert!(is_favorites_key(&cache_key(&["7", "my-collection/playlists/folders", &params, "v2"])));
+        assert!(is_favorites_key(&cache_key(&["7", "users/7/favorites/albums", &params, "v1"])));
+        assert!(!is_favorites_key(&cache_key(&["7", "albums/9", &params, "v1"])));
     }
 }

@@ -241,15 +241,15 @@ mod tests {
         let cache = Cache::default();
         let fetches = std::cell::Cell::new(0);
         let get = |key: &str| cache.get(key, || { fetches.set(fetches.get() + 1); Ok(json!(fetches.get())) }).unwrap();
-        for key in ["u/users/7/favorites/albums", "u/albums/9", "v2/my-collection/playlists/folders"] {
+        for key in ["gone/a", "kept/b", "gone/c"] {
             get(key);
         }
         assert_eq!(fetches.get(), 3);
-        cache.remove_where(|key| key.contains("/favorites/") || key.contains("my-collection"));
-        get("u/albums/9");
+        cache.remove_where(|key| key.starts_with("gone"));
+        get("kept/b");
         assert_eq!(fetches.get(), 3);
-        get("u/users/7/favorites/albums");
-        get("v2/my-collection/playlists/folders");
+        get("gone/a");
+        get("gone/c");
         assert_eq!(fetches.get(), 5);
     }
 
@@ -260,6 +260,7 @@ mod tests {
         cache.get("kept/y", || { cache.remove_where(|key| key.starts_with("gone")); Ok(json!(1)) }).unwrap();
         assert_eq!(cache.get("gone/x", || Ok(json!(2))).unwrap(), json!(2));
         assert_eq!(cache.get("kept/y", || Ok(json!(3))).unwrap(), json!(1));
+        assert_eq!(cache.get("gone/x", || Ok(json!(4))).unwrap(), json!(2), "the stale mark is cleared");
     }
 
     fn cache_clear_from_inside(cache: &Cache) {

@@ -32,7 +32,12 @@ pub struct Catalog {
     subtabs: std::sync::atomic::AtomicBool,
 }
 
-fn cache_key(parts: &[&str]) -> String {
+/// Cache name of the Library playlists snapshot. It carries "my-collection"
+/// so a favorite, which changes that listing, drops it with the other
+/// collection keys.
+pub(crate) const PLAYLISTS_SNAPSHOT: &str = "my-collection-snapshot";
+
+pub(crate) fn cache_key(parts: &[&str]) -> String {
     parts.join("\u{1f}")
 }
 
@@ -138,7 +143,7 @@ impl Catalog {
             return Err(Failure::invalid("Invalid library category."));
         }
         if kind == "playlists" {
-            let snapshot = self.cache.get(&cache_key(&[&user, "folder-collection"]), || folder_collection(self))?;
+            let snapshot = self.cache.get(&cache_key(&[&user, PLAYLISTS_SNAPSHOT]), || folder_collection(self))?;
             let items = list_at(&snapshot, "items");
             let start = (offset as usize).min(items.len());
             let end = (offset as usize).saturating_add(limit as usize).min(items.len());
