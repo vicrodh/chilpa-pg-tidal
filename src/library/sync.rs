@@ -23,7 +23,7 @@ use crate::images::{image_url, ImageUse};
 use crate::items::{ident, unbox};
 use crate::json::{at, first, int_at, list_at, text};
 use crate::library::rows::{row, Row, Source};
-use crate::library::store::Store;
+use crate::library::store::{Store, INTERRUPTED};
 use crate::state::{Failure, Result};
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashSet, VecDeque};
@@ -52,14 +52,20 @@ pub const DEFAULT_RETRY_SECONDS: i64 = 2;
 pub const MAX_RETRY_SECONDS: i64 = 3600;
 /// Wait before trying again when Tidal could not be reached.
 pub const OFFLINE_RETRY_SECONDS: i64 = 2;
+/// Wait after a server error (5xx), which keeps what was downloaded.
+pub const SERVER_RETRY_SECONDS: i64 = 10;
+/// Wait after any other failure, which drops the generation being built, so
+/// a failure that repeats is not tried again on every page request.
+pub const ERROR_RETRY_SECONDS: i64 = 10;
 
 const TOO_LARGE: &str = "This collection is too large to load at once.";
 const TOO_MANY_FOLDERS: &str = "The folder collection exceeds the current limit.";
-/// What `Store` fails with when the generation being built is no longer
-/// building: another `begin`, a publish or a restart dropped it.
-const INTERRUPTED: &str = "The library update was interrupted; it starts again.";
-/// The JSON-RPC code of a failure without an HTTP status: Tidal not reached.
+/// The JSON-RPC code of a failure without an HTTP status.
 const UNREACHED_CODE: i64 = -32000;
+/// What `Client::send` fails with when no answer came back. Only a timed-out
+/// send carries an outcome ("timeout"); a refused or dropped connection is
+/// told apart by this text.
+const UNREACHED_MESSAGE: &str = "Tidal could not be reached. Try again.";
 const ROOT: &str = "root";
 const CHECKING: &str = "a check in progress";
 const WORKING: &str = "a generation in progress";
@@ -95,6 +101,8 @@ pub struct TidalRemote {
 }
 
 impl TidalRemote {
+    /// `user` is the account of the `Store` this remote fills: the same id
+    /// `advance` receives, and `Store::user()`.
     pub fn new(client: Arc<Client>, user: impl Into<String>) -> TidalRemote {
         TidalRemote { client, user: user.into() }
     }
@@ -229,11 +237,16 @@ pub struct Progress {
     /// No request starts before this time, in seconds.
     retry_at: Option<i64>,
     offline: bool,
+    /// The failure of the last round; it stays until a round publishes or
+    /// finds nothing changed.
     last_error: Option<String>,
-    /// Rows downloaded into the generation being built, or the last one.
+    /// Rows in the generation being built, copied plus downloaded, or in the
+    /// last one.
     loaded: u64,
     /// No artist needed a picture at the last look; none is looked up before this time.
     artwork_rest: Option<i64>,
+    /// Artists whose lookup the store would not record; left out until `reset`.
+    artwork_skipped: HashSet<String>,
 }
 
 /// What one step left: whether the copy is still updating, how many rows the
@@ -263,7 +276,6 @@ impl Progress {
 
     fn reached(&mut self) {
         self.offline = false;
-        self.last_error = None;
     }
 
     fn start_check(&mut self) {
@@ -283,8 +295,9 @@ impl Progress {
         self.start_check();
     }
 
-    /// Drops the generation being built and keeps the error for the host.
-    fn abandon(&mut self, store: &Store, message: String) {
+    /// Drops the generation being built, keeps the error for the host and
+    /// waits `ERROR_RETRY_SECONDS` before the next round.
+    fn abandon(&mut self, store: &Store, message: String, now: i64) {
         if let Some(work) = self.work.take() {
             self.dirty_sources.extend(work.dirty);
             // The next begin drops it as well; this only frees the space sooner.
@@ -293,19 +306,21 @@ impl Progress {
         if let Some(check) = self.check.take() {
             self.dirty_sources.extend(check.dirty);
         }
+        self.loaded = 0;
         self.last_error = Some(message);
+        self.retry_at = Some(now + ERROR_RETRY_SECONDS);
     }
 
-    /// A request failed: wait when Tidal limits requests or cannot be reached,
-    /// keeping what was downloaded; drop the generation for anything else.
+    /// A request failed. When Tidal limits requests, fails on its side (5xx)
+    /// or cannot be reached, wait and keep what was downloaded; drop the
+    /// generation for anything else.
     fn interrupted(&mut self, store: &Store, failure: Failure, now: i64) {
-        if failure.status == Some(429) {
-            self.retry_at = Some(now + pause_seconds(&failure));
-        } else if unreached(&failure) {
-            self.offline = true;
-            self.retry_at = Some(now + OFFLINE_RETRY_SECONDS);
-        } else {
-            self.abandon(store, failure.message);
+        self.offline = unreached(&failure);
+        match failure.status {
+            Some(429) => self.retry_at = Some(now + pause_seconds(&failure)),
+            Some(status) if status >= 500 => self.retry_at = Some(now + SERVER_RETRY_SECONDS),
+            None if self.offline => self.retry_at = Some(now + OFFLINE_RETRY_SECONDS),
+            _ => self.abandon(store, failure.message, now),
         }
     }
 
@@ -336,12 +351,19 @@ fn pause_seconds(failure: &Failure) -> i64 {
         .clamp(1, MAX_RETRY_SECONDS)
 }
 
+/// Whether no answer came back: a send that failed or timed out, or a
+/// deadline that passed before the request could start. An answer Tidal did
+/// send (unreadable, a redirect) is not this.
 fn unreached(failure: &Failure) -> bool {
-    failure.status.is_none() && failure.code == UNREACHED_CODE
+    failure.status.is_none()
+        && failure.code == UNREACHED_CODE
+        && (failure.outcome == Some("timeout") || failure.message == UNREACHED_MESSAGE)
 }
 
+/// A failure that says nothing about the collection: limited, a server
+/// error, or no answer.
 fn transient(failure: &Failure) -> bool {
-    failure.status == Some(429) || unreached(failure)
+    failure.status.is_some_and(|status| status == 429 || status >= 500) || unreached(failure)
 }
 
 /// Why a step stopped before its end.
@@ -366,11 +388,13 @@ fn too_large() -> Halt {
     Halt::Fail(Failure::new(TOO_LARGE))
 }
 
-/// Runs one step of the sync of `store`'s account. `now` is in seconds since
-/// the epoch; `force` asks for a check even when the copy is current. The
-/// caller holds `progress` under its lock for the whole call (module docs).
+/// Runs one step of the sync of `store`'s account. `user` is that account,
+/// `store.user()`, the same one the remote was made for. `now` is in seconds
+/// since the epoch; `force` asks for a check even when the copy is current.
+/// The caller holds `progress` under its lock for the whole call (module docs).
 pub fn advance(remote: &dyn Remote, store: &Store, progress: &mut Progress, user: &str, now: i64,
                force: bool) -> StepReport {
+    debug_assert_eq!(store.user(), user, "a sync step fills its own account's copy");
     if force {
         progress.again = true;
     }
@@ -383,7 +407,7 @@ pub fn advance(remote: &dyn Remote, store: &Store, progress: &mut Progress, user
         Ok(()) | Err(Halt::Spent) => {}
         Err(Halt::Remote(failure)) => progress.interrupted(store, failure, now),
         Err(Halt::Restart) => progress.restart(),
-        Err(Halt::Fail(failure)) => progress.abandon(store, failure.message),
+        Err(Halt::Fail(failure)) => progress.abandon(store, failure.message, now),
     }
     progress.report(now)
 }
@@ -446,6 +470,10 @@ impl Step<'_> {
             let deadline = self.request()?;
             let (total, newest) = self.remote.mark(source, deadline).map_err(Halt::Remote)?;
             progress.reached();
+            // A source over the limit fails here, before anything is downloaded.
+            if matches!(source, Source::Albums | Source::Artists | Source::Tracks) && total > MAX_SOURCE_ROWS {
+                return Err(too_large());
+            }
             progress.check.as_mut().expect(CHECKING).marks.push((source, total, newest));
         }
         let status = self.store.status().map_err(Halt::Fail)?;
@@ -462,7 +490,9 @@ impl Step<'_> {
             .map(|(source, _, _)| *source)
             .collect();
         if changed.is_empty() {
-            return self.store.touch(self.now).map_err(Halt::Fail);
+            self.store.touch(self.now).map_err(Halt::Fail)?;
+            progress.last_error = None;
+            return Ok(());
         }
         match self.store.begin() {
             Ok(generation) => {
@@ -503,7 +533,7 @@ impl Step<'_> {
                 return self.publish(progress);
             };
             if !work.changed.contains(&source) {
-                self.store.copy_source(work.from, work.generation, source).map_err(stored)?;
+                progress.loaded += self.store.copy_source(work.from, work.generation, source).map_err(stored)?;
                 work.next_source();
                 continue;
             }
@@ -634,6 +664,7 @@ impl Step<'_> {
         let generation = progress.work.as_ref().expect(WORKING).generation;
         self.store.publish(generation, self.now).map_err(stored)?;
         let work = progress.work.take().expect(WORKING);
+        progress.last_error = None;
         progress.artwork_rest = None;
         for (source, total, newest) in &work.marks {
             self.store.set_mark(*source, *total, newest).map_err(Halt::Fail)?;
@@ -643,12 +674,21 @@ impl Step<'_> {
 
     /// Looks up pictures for published artists that have none, within what
     /// is left of the step's requests. What is found is kept; an empty or
-    /// failed answer is asked again after `ARTWORK_RETRY_SECONDS`.
+    /// failed answer is asked again after `ARTWORK_RETRY_SECONDS`. Pictures
+    /// are extra: a store that cannot list or record them fails nothing.
     fn artwork(&mut self, progress: &mut Progress) -> std::result::Result<(), Halt> {
         if progress.artwork_rest.is_some_and(|until| until > self.now) || !self.can_request() {
             return Ok(());
         }
-        let artists = self.store.artists_missing_art(self.now, ARTWORK_PER_STEP).map_err(Halt::Fail)?;
+        let wanted = ARTWORK_PER_STEP + progress.artwork_skipped.len();
+        let artists: Vec<String> = match self.store.artists_missing_art(self.now, wanted) {
+            Ok(found) => found
+                .into_iter()
+                .filter(|artist| !progress.artwork_skipped.contains(artist))
+                .take(ARTWORK_PER_STEP)
+                .collect(),
+            Err(_) => Vec::new(),
+        };
         if artists.is_empty() {
             progress.artwork_rest = Some(self.now + FRESH_SECONDS);
             return Ok(());
@@ -660,13 +700,17 @@ impl Step<'_> {
                     progress.reached();
                     image
                 }
-                // Limited or unreached says nothing about the artist: ask again later.
+                // A limited, failing or unreached Tidal says nothing about the artist: ask again later.
                 Err(failure) if transient(&failure) => return Err(Halt::Remote(failure)),
                 Err(_) => None,
             };
-            self.store
-                .set_artwork(&artist, image.as_deref(), self.now, self.now + ARTWORK_RETRY_SECONDS)
-                .map_err(Halt::Fail)?;
+            let retry_at = self.now + ARTWORK_RETRY_SECONDS;
+            let recorded = self.store.set_artwork(&artist, image.as_deref(), self.now, retry_at).is_ok()
+                || (image.is_some() && self.store.set_artwork(&artist, None, self.now, retry_at).is_ok());
+            if !recorded {
+                // Not recorded, it would come back first every time.
+                progress.artwork_skipped.insert(artist);
+            }
         }
         Ok(())
     }
@@ -841,6 +885,17 @@ mod tests {
 
     const LIBRARY_ROWS: u64 = 450 + 120 + 900 + 60 + 30;
 
+    /// Folders three deep: two playlists at the top, 120 in the first folder
+    /// (three pages), one in each of the other two.
+    fn nested_folders() -> Fake {
+        let mut fake = Fake { modified: "m".to_string(), ..Fake::default() };
+        fake.folders.insert(ROOT.to_string(), vec![folder(1), playlist(0), playlist(1)]);
+        fake.folders.insert(uuid(1), std::iter::once(folder(2)).chain((2..122).map(playlist)).collect());
+        fake.folders.insert(uuid(2), vec![folder(3), playlist(122)]);
+        fake.folders.insert(uuid(3), vec![playlist(123)]);
+        fake
+    }
+
     fn open() -> (TempDir, Store) {
         let folder = tempfile::tempdir().unwrap();
         let store = Store::open(folder.path(), USER).unwrap();
@@ -917,6 +972,46 @@ mod tests {
         Failure::new("Tidal could not be reached. Try again.")
     }
 
+    fn failure(status: u16, message: &str) -> Failure {
+        let mut failure = Failure::new(message);
+        failure.status = Some(status);
+        failure
+    }
+
+    /// The fake, with the albums claimed larger than a copy keeps: in their
+    /// mark, or in the total of their pages.
+    struct Huge {
+        remote: FakeRemote,
+        in_mark: bool,
+    }
+
+    impl Remote for Huge {
+        fn favorites(&self, kind: &str, offset: i64, limit: i64, deadline: Instant) -> Result<SourcePage> {
+            let mut page = self.remote.favorites(kind, offset, limit, deadline)?;
+            if kind == "albums" && !self.in_mark {
+                page.total = Some(MAX_SOURCE_ROWS + 1);
+            }
+            Ok(page)
+        }
+
+        fn folder(&self, folder: &str, offset: i64, limit: i64, deadline: Instant) -> Result<SourcePage> {
+            self.remote.folder(folder, offset, limit, deadline)
+        }
+
+        fn mixes(&self, cursor: Option<&str>, deadline: Instant) -> Result<SourcePage> {
+            self.remote.mixes(cursor, deadline)
+        }
+
+        fn mark(&self, source: Source, deadline: Instant) -> Result<(i64, String)> {
+            let (total, newest) = self.remote.mark(source, deadline)?;
+            Ok(if source == Source::Albums && self.in_mark { (MAX_SOURCE_ROWS + 1, newest) } else { (total, newest) })
+        }
+
+        fn artist_cover(&self, artist: &str, deadline: Instant) -> Result<Option<String>> {
+            self.remote.artist_cover(artist, deadline)
+        }
+    }
+
     fn generation(store: &Store) -> i64 {
         store.status().unwrap().generation
     }
@@ -986,6 +1081,7 @@ mod tests {
         assert_eq!(report.retry_after_ms, Some(5000));
         assert!(report.updating);
         assert!(report.error.is_none());
+        assert!(!report.offline);
         assert_eq!(generation(&store), 0, "nothing is published");
 
         let before = remote.calls().len();
@@ -1079,7 +1175,8 @@ mod tests {
         remote.lock().tracks.insert(0, track(900));
 
         let before = remote.calls().len();
-        sync(&remote, &store, &mut progress, NOW + 301);
+        let reports = sync(&remote, &store, &mut progress, NOW + 301);
+        assert_eq!(reports.last().unwrap().loaded, LIBRARY_ROWS + 1, "loaded counts copied rows too");
         let calls = calls_since(&remote, before);
         let downloads: Vec<&String> = calls.iter().filter(|call| !call.starts_with("mark:")).collect();
         assert!(!downloads.is_empty());
@@ -1158,12 +1255,7 @@ mod tests {
     #[test]
     fn nested_folders_are_walked_in_steps() {
         let (_folder, store) = open();
-        let mut fake = Fake { modified: "m".to_string(), ..Fake::default() };
-        fake.folders.insert(ROOT.to_string(), vec![folder(1), playlist(0), playlist(1)]);
-        fake.folders.insert(uuid(1), std::iter::once(folder(2)).chain((2..122).map(playlist)).collect());
-        fake.folders.insert(uuid(2), vec![folder(3), playlist(122)]);
-        fake.folders.insert(uuid(3), vec![playlist(123)]);
-        let remote = FakeRemote::new(fake);
+        let remote = FakeRemote::new(nested_folders());
         let mut progress = Progress::default();
         let reports = sync(&remote, &store, &mut progress, NOW);
         assert!(reports.len() > 1, "the walk spans several steps");
@@ -1243,57 +1335,171 @@ mod tests {
     }
 
     #[test]
-    fn another_error_drops_the_generation_and_the_next_request_starts_over() {
+    fn a_failed_round_waits_and_keeps_its_error_until_a_round_succeeds() {
         let (_folder, store) = open();
         let remote = FakeRemote::new(library());
-        let mut forbidden = Failure::new("This account cannot access this content.");
-        forbidden.status = Some(403);
-        remote.fail("favorites:artists", forbidden);
+        remote.fail("favorites:artists", failure(403, "This account cannot access this content."));
         let mut progress = Progress::default();
         let failed = step_until(&remote, &store, &mut progress, NOW, |report, _| report.error.is_some());
         assert_eq!(failed.error.as_deref(), Some("This account cannot access this content."));
-        assert!(!failed.updating, "a failed sync does not keep the host asking");
+        assert!(!failed.updating, "a failed round does not keep the host asking");
+        assert_eq!(failed.retry_after_ms, Some(ERROR_RETRY_SECONDS as u64 * 1000));
+        assert!(!failed.offline);
         assert!(progress.work.is_none());
         assert_eq!(generation(&store), 0);
 
-        let reports = sync(&remote, &store, &mut progress, NOW);
-        assert!(reports.last().unwrap().error.is_none());
+        let before = remote.calls().len();
+        let waiting = step(&remote, &store, &mut progress, NOW + ERROR_RETRY_SECONDS - 1);
+        assert_eq!(remote.calls().len(), before, "a failed round is not tried again at once");
+        assert_eq!(waiting.error, failed.error, "the error stays while the round waits");
+        assert!(!waiting.updating);
+
+        let reports = sync(&remote, &store, &mut progress, NOW + ERROR_RETRY_SECONDS);
+        assert!(reports.len() > 1);
+        assert_eq!(reports[0].error, failed.error, "a request that succeeds does not clear the error");
+        assert!(reports.last().unwrap().error.is_none(), "the round that publishes does");
         assert_eq!(generation(&store), 2, "the dropped generation is not reused");
         assert_eq!(store.status().unwrap().items, LIBRARY_ROWS);
     }
 
     #[test]
-    fn a_collection_over_the_limit_is_refused() {
+    fn a_source_over_the_limit_fails_at_its_mark_without_downloading() {
         let (_folder, store) = open();
-        let remote = FakeRemote::new(library());
+        let huge = Huge { remote: FakeRemote::new(library()), in_mark: true };
         let mut progress = Progress::default();
-        // Tidal says the albums are more than a copy keeps.
-        struct Huge(FakeRemote);
-        impl Remote for Huge {
-            fn favorites(&self, kind: &str, offset: i64, limit: i64, deadline: Instant) -> Result<SourcePage> {
-                let mut page = self.0.favorites(kind, offset, limit, deadline)?;
-                if kind == "albums" {
-                    page.total = Some(MAX_SOURCE_ROWS + 1);
-                }
-                Ok(page)
-            }
-            fn folder(&self, folder: &str, offset: i64, limit: i64, deadline: Instant) -> Result<SourcePage> {
-                self.0.folder(folder, offset, limit, deadline)
-            }
-            fn mixes(&self, cursor: Option<&str>, deadline: Instant) -> Result<SourcePage> {
-                self.0.mixes(cursor, deadline)
-            }
-            fn mark(&self, source: Source, deadline: Instant) -> Result<(i64, String)> {
-                self.0.mark(source, deadline)
-            }
-            fn artist_cover(&self, artist: &str, deadline: Instant) -> Result<Option<String>> {
-                self.0.artist_cover(artist, deadline)
-            }
-        }
-        let huge = Huge(remote);
+        let report = advance(&huge, &store, &mut progress, USER, NOW, false);
+        assert_eq!(report.error.as_deref(), Some(TOO_LARGE));
+        assert!(!report.updating);
+        assert_eq!(huge.remote.calls(), ["mark:albums"], "nothing is downloaded");
+        assert_eq!(generation(&store), 0);
+
+        let again = advance(&huge, &store, &mut progress, USER, NOW + 1, false);
+        assert_eq!(huge.remote.calls().len(), 1, "nothing is asked while the failure waits");
+        assert_eq!(again.error.as_deref(), Some(TOO_LARGE));
+    }
+
+    #[test]
+    fn a_page_over_the_limit_is_refused() {
+        let (_folder, store) = open();
+        let huge = Huge { remote: FakeRemote::new(library()), in_mark: false };
+        let mut progress = Progress::default();
         let report = advance(&huge, &store, &mut progress, USER, NOW, false);
         assert_eq!(report.error.as_deref(), Some(TOO_LARGE));
         assert!(!report.updating);
         assert_eq!(generation(&store), 0);
+    }
+
+    #[test]
+    fn a_server_error_waits_and_resumes_at_the_same_page() {
+        let (_folder, store) = open();
+        let remote = FakeRemote::new(library());
+        remote.fail("favorites:tracks:500", failure(503, "Tidal could not complete the request."));
+        let mut progress = Progress::default();
+        let report = step_until(&remote, &store, &mut progress, NOW, |report, _| report.retry_after_ms.is_some());
+        assert_eq!(report.retry_after_ms, Some(SERVER_RETRY_SECONDS as u64 * 1000));
+        assert!(report.updating);
+        assert!(report.error.is_none(), "a server error is not an error of the copy");
+        assert!(!report.offline);
+        assert!(progress.work.is_some(), "the generation is kept");
+
+        let before = remote.calls().len();
+        step(&remote, &store, &mut progress, NOW + SERVER_RETRY_SECONDS - 1);
+        assert_eq!(remote.calls().len(), before, "nothing is asked before the wait ends");
+
+        let reports = sync(&remote, &store, &mut progress, NOW + SERVER_RETRY_SECONDS);
+        assert_eq!(calls_since(&remote, before).first().map(String::as_str), Some("favorites:tracks:500"));
+        let calls = remote.calls();
+        assert_eq!(times(&calls, "favorites:tracks:500"), 2, "the failed page is read once more");
+        for page in ["favorites:albums:0", "favorites:artists:0", "favorites:tracks:0"] {
+            assert_eq!(times(&calls, page), 1, "{page} is not downloaded again");
+        }
+        assert_eq!(marks_read(&calls), 5);
+        assert!(reports.iter().all(|report| report.error.is_none()));
+        assert_eq!(generation(&store), 1, "one generation, published once");
+        assert_eq!(store.status().unwrap().items, LIBRARY_ROWS);
+        assert_eq!(reports.last().unwrap().loaded, LIBRARY_ROWS, "no row lost or counted twice");
+    }
+
+    #[test]
+    fn an_answer_that_cannot_be_read_is_an_error_not_offline() {
+        let (_folder, store) = open();
+        let remote = FakeRemote::new(library());
+        remote.fail("favorites:albums", Failure::new("Tidal returned an unreadable response."));
+        let mut progress = Progress::default();
+        let report = step_until(&remote, &store, &mut progress, NOW, |report, _| report.error.is_some());
+        assert!(!report.offline);
+        assert_eq!(report.error.as_deref(), Some("Tidal returned an unreadable response."));
+        assert_eq!(report.retry_after_ms, Some(ERROR_RETRY_SECONDS as u64 * 1000));
+        assert!(progress.work.is_none(), "the generation is dropped");
+
+        assert!(unreached(&unreachable()));
+        assert!(unreached(&Failure::new("The optional request ran out of time.").outcome("timeout")));
+        assert!(!unreached(&Failure::new("Tidal returned an unexpected redirect.")));
+        assert!(!unreached(&Failure::new("The optional request needs a current account.").outcome("no token")));
+    }
+
+    #[test]
+    fn a_failure_with_a_status_is_not_offline() {
+        let (_folder, store) = open();
+        let remote = FakeRemote::new(library());
+        remote.fail("mark:albums", unreachable());
+        let mut progress = Progress::default();
+        let unreached_report = step(&remote, &store, &mut progress, NOW);
+        assert!(unreached_report.offline);
+        assert_eq!(unreached_report.retry_after_ms, Some(OFFLINE_RETRY_SECONDS as u64 * 1000));
+
+        remote.fail("mark:albums", limited(1000));
+        let limited_report = step(&remote, &store, &mut progress, NOW + OFFLINE_RETRY_SECONDS);
+        assert!(!limited_report.offline, "Tidal answered");
+        assert_eq!(limited_report.retry_after_ms, Some(1000));
+    }
+
+    #[test]
+    fn a_folder_walk_interrupted_mid_folder_resumes_at_its_page() {
+        for (name, interruption) in [("limited", limited(1000)), ("unreached", unreachable())] {
+            let (_folder, store) = open();
+            let remote = FakeRemote::new(nested_folders());
+            let failing = format!("folder:{}:50", uuid(1));
+            remote.fail(&failing, interruption);
+            let mut progress = Progress::default();
+            let report = step_until(&remote, &store, &mut progress, NOW, |report, _| report.retry_after_ms.is_some());
+            assert!(report.updating && report.error.is_none(), "{name}");
+
+            let reports = sync(&remote, &store, &mut progress, NOW + 2);
+            assert!(reports.iter().all(|report| report.error.is_none()), "{name}");
+            let calls = remote.calls();
+            assert_eq!(times(&calls, &failing), 2, "{name}: the failed page is read once more");
+            let once = [format!("folder:{ROOT}:0"), format!("folder:{}:0", uuid(1)), format!("folder:{}:100", uuid(1)),
+                format!("folder:{}:0", uuid(2)), format!("folder:{}:0", uuid(3))];
+            for page in &once {
+                assert_eq!(times(&calls, page), 1, "{name}: {page} is read once");
+            }
+            assert_eq!(calls.iter().filter(|call| call.starts_with("folder:")).count(), 7, "{name}");
+            assert_eq!(count(&store, View::Playlists, &Filters::default(), Order::Title), 124, "{name}");
+            assert_eq!(store.folders().unwrap().len(), 3, "{name}");
+            assert_eq!(generation(&store), 1, "{name}");
+        }
+    }
+
+    #[test]
+    fn an_artist_the_store_will_not_record_is_skipped() {
+        let (_folder, store) = open();
+        let long = "a".repeat(70);
+        let mut fake = Fake {
+            artists: vec![json!({"created": ADDED, "item": {"id": long.clone(), "name": "Long", "picture": null}}), artist(0, false)],
+            modified: "m".to_string(),
+            ..Fake::default()
+        };
+        fake.covers.insert("2000".to_string(), Some(COVER.to_string()));
+        let remote = FakeRemote::new(fake);
+        let mut progress = Progress::default();
+        let mut reports = sync(&remote, &store, &mut progress, NOW);
+        reports.push(step(&remote, &store, &mut progress, NOW));
+        reports.extend(sync(&remote, &store, &mut progress, NOW + FRESH_SECONDS));
+        assert!(reports.iter().all(|report| report.error.is_none()), "{reports:?}");
+        let calls = remote.calls();
+        assert_eq!(times(&calls, &format!("cover:{long}")), 1, "asked once, then left out");
+        assert_eq!(times(&calls, "cover:2000"), 1);
+        assert_eq!(store.artwork("2000").unwrap().and_then(|artwork| artwork.image).as_deref(), Some(COVER));
     }
 }

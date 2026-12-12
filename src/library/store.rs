@@ -15,6 +15,9 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 pub const STALE_CURSOR: &str = "The library cursor is stale; reload the first page.";
+/// What a write to a generation fails with once it is no longer being built:
+/// another `begin`, a publish or a restart dropped it.
+pub const INTERRUPTED: &str = "The library update was interrupted; it starts again.";
 
 const MAX_PAGE: usize = 100;
 const MAX_CURSOR_BYTES: usize = 16_384;
@@ -262,7 +265,7 @@ fn building(connection: &Connection, generation: i64) -> Result<()> {
     if state.as_deref() == Some("building") {
         Ok(())
     } else {
-        Err(Failure::new("The library update was interrupted; it starts again."))
+        Err(Failure::new(INTERRUPTED))
     }
 }
 
@@ -421,12 +424,12 @@ impl Store {
     }
 
     /// Copies one source's rows, and for playlists their folders, from one
-    /// generation into the one being built.
-    pub fn copy_source(&self, from: i64, to: i64, source: Source) -> Result<()> {
+    /// generation into the one being built. Returns how many rows it copied.
+    pub fn copy_source(&self, from: i64, to: i64, source: Source) -> Result<u64> {
         let mut connection = self.lock();
         let transaction = connection.transaction().map_err(fault)?;
         building(&transaction, to)?;
-        transaction
+        let copied = transaction
             .execute(
                 &format!(
                     "INSERT OR REPLACE INTO rows(generation, {COLUMNS})
@@ -444,7 +447,8 @@ impl Store {
                 )
                 .map_err(fault)?;
         }
-        transaction.commit().map_err(fault)
+        transaction.commit().map_err(fault)?;
+        Ok(copied as u64)
     }
 
     pub fn ingest(&self, generation: i64, rows: &[Row]) -> Result<()> {
@@ -948,7 +952,7 @@ mod tests {
         assert_eq!(decoded["g"], first);
 
         let second = store.begin().unwrap();
-        store.copy_source(first, second, Source::Albums).unwrap();
+        assert_eq!(store.copy_source(first, second, Source::Albums).unwrap(), 150);
         store.publish(second, 200).unwrap();
         let status = store.status().unwrap();
         assert_eq!((status.generation, status.items, status.revision), (second, 150, 2));
@@ -1201,8 +1205,8 @@ mod tests {
         let folders = vec![("folder:a".to_string(), "jazz".to_string()), ("folder:b".to_string(), "Rock".to_string())];
         assert_eq!(store.folders().unwrap(), folders);
         let second = store.begin().unwrap();
-        store.copy_source(first, second, Source::Playlists).unwrap();
-        store.copy_source(first, second, Source::Artists).unwrap();
+        assert_eq!(store.copy_source(first, second, Source::Playlists).unwrap(), 1, "folders are not counted as rows");
+        assert_eq!(store.copy_source(first, second, Source::Artists).unwrap(), 2);
         store.publish(second, 200).unwrap();
         assert_eq!(store.folders().unwrap(), folders, "copying playlists keeps their folders");
         assert_eq!(store.status().unwrap().items, 3);
