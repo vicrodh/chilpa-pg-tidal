@@ -25,10 +25,6 @@ const MAX_PAGE: u64 = 100;
 const STALE_CODE: i64 = -32010;
 /// The shortest wait the host is asked for while the copy updates.
 const MIN_REFRESH_MS: u64 = 250;
-/// What `Client::send` fails with when no answer came back.
-const UNREACHED: &str = "Tidal could not be reached. Try again.";
-/// Seconds before a failed token check of an account is tried again.
-const TOKEN_RETRY_SECONDS: i64 = 10;
 
 /// The views in the order the sidebar lists them, with their icons.
 const VIEWS: [(View, &str); 6] = [
@@ -50,8 +46,6 @@ struct AccountCopy {
     dirty: Mutex<BTreeSet<Source>>,
     /// The last step's report, for answers given while another step runs.
     last: Mutex<StepReport>,
-    /// After a failed token check, no check before this time, in seconds.
-    token_retry_at: Mutex<Option<i64>>,
 }
 
 impl AccountCopy {
@@ -62,25 +56,7 @@ impl AccountCopy {
             progress: Mutex::new(Progress::default()),
             dirty: Mutex::new(BTreeSet::new()),
             last: Mutex::new(StepReport::default()),
-            token_retry_at: Mutex::new(None),
         }
-    }
-
-    /// While a failed token check waits, its report with the time left.
-    fn token_wait(&self, now: i64) -> Option<StepReport> {
-        let due = (*lock(&self.token_retry_at)).filter(|due| *due > now)?;
-        let mut report = lock(&self.last).clone();
-        report.retry_after_ms = Some((due - now) as u64 * 1000);
-        Some(report)
-    }
-
-    /// Records a failed token check; the token is not checked again for
-    /// `TOKEN_RETRY_SECONDS`.
-    fn token_failed(&self, failure: &Failure, now: i64) -> StepReport {
-        *lock(&self.token_retry_at) = Some(now + TOKEN_RETRY_SECONDS);
-        let report = token_report(failure, lock(&self.last).loaded);
-        *lock(&self.last) = report.clone();
-        report
     }
 }
 
@@ -94,28 +70,6 @@ pub struct Library {
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-/// Whether no answer came back: a send that failed or timed out. Task 6's
-/// failure classifier in sync.rs replaces this once its next round lands.
-fn unreached(failure: &Failure) -> bool {
-    failure.status.is_none() && (failure.outcome == Some("timeout") || failure.message == UNREACHED)
-}
-
-/// How a failed token check is told. The host drops a page's rows when it
-/// carries an error, so a failure that says nothing about the account (no
-/// answer, a limited or failing Tidal) serves the copy without one; a missing
-/// or refused sign-in says why.
-fn token_report(failure: &Failure, loaded: u64) -> StepReport {
-    let offline = unreached(failure);
-    let transient = failure.status.is_some_and(|status| status == 429 || status >= 500);
-    StepReport {
-        updating: false,
-        loaded,
-        retry_after_ms: Some(TOKEN_RETRY_SECONDS as u64 * 1000),
-        error: (!offline && !transient).then(|| failure.message.clone()),
-        offline,
-    }
 }
 
 /// The answer to a cursor of a copy that was replaced: the same selection
@@ -183,6 +137,9 @@ impl Library {
         if selection.generation.is_some_and(|generation| generation != status.generation) {
             return Err(stale(selection));
         }
+        // The host drops the rows of a reply that carries an error, so the
+        // sync's error is told only while there is no copy to show.
+        let error = if status.generation == 0 { report.error.as_deref().map(|text| tr(locale, text)) } else { None };
         let folders = if view == View::Playlists { copy.store.folders().unwrap_or_default() } else { Vec::new() };
         let filters = presented(&selection.filters);
         let order = selection.order.value();
@@ -216,7 +173,7 @@ impl Library {
             "loading": status.generation == 0,
             "updating": report.updating,
             "sync_loaded": report.loaded,
-            "error": report.error,
+            "error": error,
             "offline": report.offline,
             "retry_after_ms": report.retry_after_ms,
             "filters": filters,
@@ -297,10 +254,9 @@ impl Library {
 
     /// One sync step, when no other request is running one. A continuation
     /// page (one with a cursor) starts no round: it only lets one already
-    /// under way go on, as pg-qbz does. The token is checked first,
-    /// refreshing it if it is about to expire; when that fails the copy is
-    /// served as it is, and the token is not checked again for
-    /// `TOKEN_RETRY_SECONDS`.
+    /// under way go on, as pg-qbz does. The step checks the token itself,
+    /// right before its first request, so a step that asks Tidal nothing
+    /// never refreshes it.
     fn step(&self, copy: &AccountCopy, user: &str, force: bool, continuation: bool) -> StepReport {
         if continuation {
             let last = lock(&copy.last).clone();
@@ -318,17 +274,10 @@ impl Library {
             }
         };
         let now = crate::client::now() as i64;
-        if let Some(report) = copy.token_wait(now) {
-            return report;
-        }
         let dirty = std::mem::take(&mut *lock(&copy.dirty));
         for source in dirty {
             progress.dirty(source);
         }
-        if let Err(failure) = self.client.token() {
-            return copy.token_failed(&failure, now);
-        }
-        *lock(&copy.token_retry_at) = None;
         let report = advance(&*copy.remote, &copy.store, &mut progress, user, now, force);
         *lock(&copy.last) = report.clone();
         report
@@ -345,7 +294,8 @@ mod tests {
     use tempfile::TempDir;
 
     const ADDED: &str = "2026-11-18T13:08:16.380+0000";
-    const NOW: i64 = 1_800_000_000;
+    /// What `Client::send` fails with when no answer came back.
+    const UNREACHED: &str = "Tidal could not be reached. Try again.";
     const ACCOUNT: &str = r#"{"user_id":"7","access_token":"t","expires":9e12,"country":"US"}"#;
 
     /// A Tidal collection in memory; offline, every read fails unanswered.
@@ -359,6 +309,12 @@ mod tests {
         offline: bool,
         /// Every read asked, answered or not.
         calls: usize,
+        /// What every token check fails with, while set.
+        token: Option<Failure>,
+        /// Token checks made.
+        readies: usize,
+        /// Sources whose marks Tidal refuses, and how.
+        refused: Vec<(Source, Failure)>,
     }
 
     struct FakeRemote(Mutex<Fake>);
@@ -380,6 +336,18 @@ mod tests {
         fn calls(&self) -> usize {
             self.0.lock().unwrap().calls
         }
+
+        fn readies(&self) -> usize {
+            self.0.lock().unwrap().readies
+        }
+
+        fn fail_token(&self, failure: Failure) {
+            self.0.lock().unwrap().token = Some(failure);
+        }
+
+        fn refuse(&self, source: Source, failure: Failure) {
+            self.0.lock().unwrap().refused.push((source, failure));
+        }
     }
 
     fn slice(items: &[Value], offset: i64, limit: i64) -> SourcePage {
@@ -393,6 +361,15 @@ mod tests {
     }
 
     impl Remote for FakeRemote {
+        fn ready(&self) -> Result<()> {
+            let mut fake = self.0.lock().unwrap();
+            fake.readies += 1;
+            match &fake.token {
+                Some(failure) => Err(failure.clone()),
+                None => Ok(()),
+            }
+        }
+
         fn favorites(&self, kind: &str, offset: i64, limit: i64, _deadline: Instant) -> Result<SourcePage> {
             let fake = self.answer()?;
             let items = match kind {
@@ -416,6 +393,9 @@ mod tests {
 
         fn mark(&self, source: Source, _deadline: Instant) -> Result<(i64, String)> {
             let fake = self.answer()?;
+            if let Some((_, failure)) = fake.refused.iter().find(|(refused, _)| *refused == source) {
+                return Err(failure.clone());
+            }
             let items = match source {
                 Source::Albums => &fake.albums,
                 Source::Artists => &fake.artists,
@@ -651,62 +631,122 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_token_check_is_told_by_its_cause() {
-        let no_answer = token_report(&Failure::new(UNREACHED), 3);
-        assert!(no_answer.offline && no_answer.error.is_none(), "{no_answer:?}");
-        assert_eq!(no_answer.loaded, 3);
-        assert_eq!(no_answer.retry_after_ms, Some(10_000));
-        let timed_out = token_report(&Failure::new("Any text").outcome("timeout"), 0);
-        assert!(timed_out.offline && timed_out.error.is_none(), "{timed_out:?}");
-        let signed_out = Failure::new("Sign in to Tidal first.").code(-32001).outcome("no token");
-        let signed_out = token_report(&signed_out, 0);
-        assert_eq!(signed_out.error.as_deref(), Some("Sign in to Tidal first."));
-        assert!(!signed_out.offline);
-        let mut refused = Failure::new("Sign in to Tidal again.").code(-32001);
-        refused.status = Some(401);
-        let refused = token_report(&refused, 0);
-        assert_eq!(refused.error.as_deref(), Some("Sign in to Tidal again."));
-        assert!(!refused.offline);
-        let mut failing = Failure::new("Tidal could not complete the request.");
-        failing.status = Some(503);
-        let failing = token_report(&failing, 0);
-        assert!(failing.error.is_none() && !failing.offline, "{failing:?}");
-        for report in [no_answer, timed_out, signed_out, refused, failing] {
-            assert!(!report.updating);
-        }
-    }
-
-    #[test]
-    fn a_failed_token_check_waits_ten_seconds() {
-        let folder = tempfile::tempdir().unwrap();
-        let store = Store::open(folder.path(), "7").unwrap();
-        let copy = AccountCopy::new(store, Arc::new(FakeRemote(Mutex::new(Fake::default()))));
-        assert!(copy.token_wait(NOW).is_none(), "nothing waits before a failure");
-        let failed = copy.token_failed(&Failure::new(UNREACHED), NOW);
-        assert!(failed.offline && failed.error.is_none());
-        let waiting = copy.token_wait(NOW + 4).expect("the check waits");
-        assert_eq!(waiting.retry_after_ms, Some(6000));
-        assert!(waiting.offline && waiting.error.is_none());
-        assert!(copy.token_wait(NOW + 10).is_none(), "after ten seconds the token is checked again");
-    }
-
-    #[test]
-    fn a_signed_out_token_serves_the_copy_with_its_error_and_waits() {
+    fn offline_with_a_copy_serves_it_when_the_token_cannot_be_refreshed() {
         let setup = setup(collection());
         publish(&setup.library);
+        let copy = setup.library.copy("7").unwrap();
+        copy.store.touch(crate::client::now() as i64 - 1000).unwrap();
+        setup.remote.fail_token(Failure::new(UNREACHED));
         let calls = setup.remote.calls();
-        setup.client.session().account = json!({"user_id": "7", "country": "US"});
         let answer = page(&setup.library, json!({"ref": "library:albums"}));
-        assert_eq!(answer["error"], "Sign in to Tidal first.", "{answer}");
+        assert!(!refs(&answer).is_empty(), "the copy is served: {answer}");
+        assert_eq!(answer["offline"], true, "{answer}");
+        assert!(answer["error"].is_null(), "{answer}");
+        assert_eq!(answer["updating"], true, "the round waits for Tidal: {answer}");
+        assert!(setup.remote.readies() > 0, "the step checked the token before its first request");
+        assert_eq!(setup.remote.calls(), calls, "nothing is asked without a token");
+    }
+
+    #[test]
+    fn a_fresh_copy_is_served_without_touching_the_token() {
+        let setup = setup(collection());
+        publish(&setup.library);
+        setup.remote.fail_token(Failure::new(UNREACHED));
+        let readies = setup.remote.readies();
+        let answer = page(&setup.library, json!({"ref": "library:albums"}));
+        assert!(!refs(&answer).is_empty(), "{answer}");
+        assert!(answer["error"].is_null(), "{answer}");
+        assert_eq!(answer["offline"], false, "{answer}");
+        assert_eq!(answer["updating"], false, "{answer}");
+        assert_eq!(setup.remote.readies(), readies, "a step that asks Tidal nothing never checks the token");
+    }
+
+    #[test]
+    fn a_signed_out_token_serves_the_copy_and_waits() {
+        let setup = setup(collection());
+        publish(&setup.library);
+        let copy = setup.library.copy("7").unwrap();
+        copy.store.touch(crate::client::now() as i64 - 1000).unwrap();
+        setup.remote.fail_token(Failure::new("Sign in to Tidal first.").code(-32001).outcome("no token"));
+        let calls = setup.remote.calls();
+        let answer = page(&setup.library, json!({"ref": "library:albums"}));
+        assert!(!refs(&answer).is_empty(), "the copy is still read: {answer}");
+        assert!(answer["error"].is_null(), "with a copy the reply carries no error: {answer}");
         assert_eq!(answer["offline"], false);
-        assert_eq!(answer["updating"], false);
-        assert_eq!(answer["retry_after_ms"], 10_000);
-        assert!(!refs(&answer).is_empty(), "the copy is still read");
-        setup.client.session().account = serde_json::from_str(ACCOUNT).unwrap();
+        assert_eq!(answer["updating"], true, "the round waits for the account: {answer}");
+        assert_eq!(answer["retry_after_ms"], 30_000);
+        assert_eq!(lock(&copy.last).error.as_deref(), Some("Sign in to Tidal again."), "the sync keeps why");
+        let readies = setup.remote.readies();
         let waiting = page(&setup.library, json!({"ref": "library:albums"}));
-        assert_eq!(waiting["error"], "Sign in to Tidal first.", "the failed check waits ten seconds: {waiting}");
-        assert!(waiting["retry_after_ms"].as_u64().unwrap() <= 10_000);
-        assert_eq!(setup.remote.calls(), calls, "no sync step runs while the token check waits");
+        assert!(waiting["retry_after_ms"].as_u64().unwrap() <= 30_000, "{waiting}");
+        assert_eq!(setup.remote.readies(), readies, "the token is not checked inside the wait");
+        assert_eq!(setup.remote.calls(), calls, "no sync step asks Tidal while the account waits");
+    }
+
+    #[test]
+    fn a_reply_with_a_copy_never_carries_the_sync_error() {
+        let setup = setup(collection());
+        publish(&setup.library);
+        let mut refusal = Failure::new("This account cannot access this content.");
+        refusal.status = Some(403);
+        setup.remote.refuse(Source::Albums, refusal);
+        setup.library.changed(Source::Albums);
+        let answer = publish(&setup.library);
+        assert!(!refs(&answer).is_empty(), "{answer}");
+        assert!(answer["error"].is_null(), "{answer}");
+        assert_eq!(answer["updating"], false);
+        let copy = setup.library.copy("7").unwrap();
+        assert_eq!(lock(&copy.last).error.as_deref(), Some("This account cannot access this content."),
+            "the round failed; only the reply leaves it out");
+    }
+
+    #[test]
+    fn a_first_sync_failure_reaches_the_reply_translated() {
+        let setup = setup(collection());
+        let text = "Tidal did not accept the sign-in. Try again.";
+        for source in Source::ALL {
+            let mut refusal = Failure::new(text);
+            refusal.status = Some(403);
+            setup.remote.refuse(source, refusal);
+        }
+        let mut answer = Value::Null;
+        for _ in 0..20 {
+            answer = setup.library.page(&json!({"ref": "library:all"}), "es").unwrap();
+            if answer["updating"] == false {
+                break;
+            }
+        }
+        assert_eq!(answer["updating"], false, "{answer}");
+        assert_eq!(answer["loading"], true, "nothing was published: {answer}");
+        assert_eq!(answer["error"], tr("es", text), "{answer}");
+        assert_ne!(answer["error"], text, "the catalog translates it");
+        assert!(refs(&answer).is_empty());
+    }
+
+    #[test]
+    fn a_locked_progress_still_says_updating() {
+        let setup = setup(collection());
+        let first = page(&setup.library, json!({"ref": "library:all"}));
+        assert_eq!(first["updating"], true, "the first sync is under way: {first}");
+        let copy = setup.library.copy("7").unwrap();
+        let calls = setup.remote.calls();
+        let _held = copy.progress.lock().unwrap();
+        let answer = page(&setup.library, json!({"ref": "library:all"}));
+        assert_eq!(answer["updating"], true, "{answer}");
+        assert_eq!(answer["refresh_after_ms"], 250, "{answer}");
+        assert!(answer["error"].is_null(), "{answer}");
+        assert_eq!(setup.remote.calls(), calls);
+    }
+
+    #[test]
+    fn the_tidal_remote_checks_the_signed_in_token() {
+        let setup = setup(collection());
+        let remote = TidalRemote::new(setup.client.clone(), "7");
+        assert!(remote.ready().is_ok(), "a current token needs no refresh");
+        setup.client.session().account = json!({"user_id": "7", "country": "US"});
+        let failure = remote.ready().err().expect("no token, no check");
+        assert_eq!(failure.code, -32001);
+        assert_eq!(failure.outcome, Some("no token"));
     }
 
     #[test]

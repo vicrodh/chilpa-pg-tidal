@@ -79,9 +79,23 @@ pub struct Artwork {
     pub retry_at: i64,
 }
 
+/// What one source of a published copy was built from: Tidal's total and
+/// newest entry at the check, and whether this copy downloaded the source or
+/// carried its rows over unchanged.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mark {
+    pub source: Source,
+    pub total: i64,
+    pub newest: String,
+    pub downloaded: bool,
+}
+
 pub struct Store {
     connection: Mutex<Connection>,
     user: String,
+    /// Failures the next calls of an operation answer with, for tests.
+    #[cfg(test)]
+    faults: Mutex<Vec<(&'static str, Failure)>>,
 }
 
 /// Where a page stopped. It carries nothing else: the generation, the query
@@ -391,7 +405,12 @@ impl Store {
         create_private_file(&path).map_err(|_| Failure::new("The library copy could not be created."))?;
         let connection = Connection::open(&path).map_err(fault)?;
         initialize(&connection, user)?;
-        Ok(Store { connection: Mutex::new(connection), user: user.to_string() })
+        Ok(Store {
+            connection: Mutex::new(connection),
+            user: user.to_string(),
+            #[cfg(test)]
+            faults: Mutex::new(Vec::new()),
+        })
     }
 
     pub fn user(&self) -> &str {
@@ -402,12 +421,44 @@ impl Store {
         self.connection.lock().unwrap_or_else(|poison| poison.into_inner())
     }
 
+    /// Makes the next call of `operation` ("status", "marks", "touch",
+    /// "begin", "copy_source", "ingest", "put_folders" or "publish") fail
+    /// with `failure`. Each call takes one.
+    #[cfg(test)]
+    pub(crate) fn fail_next(&self, operation: &'static str, failure: Failure) {
+        self.faults.lock().unwrap_or_else(|poison| poison.into_inner()).push((operation, failure));
+    }
+
+    #[cfg(test)]
+    fn injected(&self, operation: &str) -> Result<()> {
+        let mut faults = self.faults.lock().unwrap_or_else(|poison| poison.into_inner());
+        match faults.iter().position(|(name, _)| *name == operation) {
+            Some(index) => Err(faults.remove(index).1),
+            None => Ok(()),
+        }
+    }
+
+    #[cfg(not(test))]
+    fn injected(&self, _operation: &str) -> Result<()> {
+        Ok(())
+    }
+
     pub fn status(&self) -> Result<Status> {
+        self.injected("status")?;
         read_status(&self.lock())
+    }
+
+    /// Rows in one generation, the one being built included.
+    pub fn count(&self, generation: i64) -> Result<u64> {
+        self.lock()
+            .query_row("SELECT COUNT(*) FROM rows WHERE generation = ?1", [generation], |row| row.get::<_, i64>(0))
+            .map(|rows| rows.max(0) as u64)
+            .map_err(fault)
     }
 
     /// Starts a new generation to fill. Any other unpublished one is dropped.
     pub fn begin(&self) -> Result<i64> {
+        self.injected("begin")?;
         let mut connection = self.lock();
         let transaction = connection.transaction().map_err(fault)?;
         drop_unpublished(&transaction)?;
@@ -423,12 +474,21 @@ impl Store {
         Ok(id)
     }
 
-    /// Copies one source's rows, and for playlists their folders, from one
-    /// generation into the one being built. Returns how many rows it copied.
+    /// Makes one source's rows, and for playlists their folders, in the
+    /// generation being built those of another generation: whatever the
+    /// source already had there is replaced. From generation 0 the source is
+    /// left empty. Returns how many rows it copied.
     pub fn copy_source(&self, from: i64, to: i64, source: Source) -> Result<u64> {
+        self.injected("copy_source")?;
         let mut connection = self.lock();
         let transaction = connection.transaction().map_err(fault)?;
         building(&transaction, to)?;
+        transaction
+            .execute("DELETE FROM rows WHERE generation = ?1 AND source = ?2", params![to, source.id()])
+            .map_err(fault)?;
+        if source == Source::Playlists {
+            transaction.execute("DELETE FROM folders WHERE generation = ?1", [to]).map_err(fault)?;
+        }
         let copied = transaction
             .execute(
                 &format!(
@@ -452,6 +512,7 @@ impl Store {
     }
 
     pub fn ingest(&self, generation: i64, rows: &[Row]) -> Result<()> {
+        self.injected("ingest")?;
         let mut connection = self.lock();
         let transaction = connection.transaction().map_err(fault)?;
         building(&transaction, generation)?;
@@ -494,6 +555,7 @@ impl Store {
 
     /// Records the folders of the generation being built: `(ref, name, parent)`.
     pub fn put_folders(&self, generation: i64, folders: &[(String, String, String)]) -> Result<()> {
+        self.injected("put_folders")?;
         let mut connection = self.lock();
         let transaction = connection.transaction().map_err(fault)?;
         building(&transaction, generation)?;
@@ -509,8 +571,12 @@ impl Store {
     }
 
     /// Makes `generation` the one every view reads, all at once, and drops
-    /// the others. Cursors of the previous generation go stale.
-    pub fn publish(&self, generation: i64, now: i64) -> Result<()> {
+    /// the others. Cursors of the previous generation go stale. In the same
+    /// transaction the marks become `marks`: a source not listed keeps none,
+    /// so no stored mark can claim content the copy does not have. A mark's
+    /// time moves to `now` only for a source this copy downloaded. Returns
+    /// the rows of the published copy.
+    pub fn publish(&self, generation: i64, now: i64, marks: &[Mark]) -> Result<u64> {
         let mut connection = self.lock();
         let transaction = connection.transaction().map_err(fault)?;
         building(&transaction, generation)?;
@@ -521,6 +587,23 @@ impl Store {
                 [generation],
             )
             .map_err(fault)?;
+        let items: i64 =
+            transaction.query_row("SELECT items FROM generations WHERE id = ?1", [generation], |row| row.get(0)).map_err(fault)?;
+        for source in Source::ALL {
+            if !marks.iter().any(|mark| mark.source == source) {
+                transaction.execute("DELETE FROM marks WHERE source = ?1", [source.id()]).map_err(fault)?;
+            }
+        }
+        for mark in marks {
+            transaction
+                .execute(
+                    "INSERT INTO marks(source, total, newest, checked_at) VALUES(?1, ?2, ?3, ?4)
+                    ON CONFLICT(source) DO UPDATE SET total = excluded.total, newest = excluded.newest,
+                    checked_at = CASE WHEN ?5 THEN excluded.checked_at ELSE marks.checked_at END",
+                    params![mark.source.id(), mark.total, mark.newest, now, mark.downloaded],
+                )
+                .map_err(fault)?;
+        }
         transaction
             .execute(
                 "UPDATE metadata SET current_generation = ?1, revision = revision + 1, checked_at = ?2 WHERE id = 1",
@@ -537,7 +620,10 @@ impl Store {
                 [generation],
             )
             .map_err(fault)?;
-        transaction.commit().map_err(fault)
+        // A fault injected here fails after every write: nothing above may stay.
+        self.injected("publish")?;
+        transaction.commit().map_err(fault)?;
+        Ok(items.max(0) as u64)
     }
 
     /// Drops the generation being built, if any, and failed ones.
@@ -582,6 +668,7 @@ impl Store {
 
     /// Records that the copy was checked against Tidal at `now`.
     pub fn touch(&self, now: i64) -> Result<()> {
+        self.injected("touch")?;
         self.lock().execute("UPDATE metadata SET checked_at = ?1 WHERE id = 1", [now]).map_err(fault)?;
         Ok(())
     }
@@ -605,6 +692,7 @@ impl Store {
 
     /// The total and newest id each source had at its last check.
     pub fn marks(&self) -> Result<Vec<(Source, i64, String)>> {
+        self.injected("marks")?;
         let connection = self.lock();
         let mut query = connection.prepare_cached("SELECT source, total, newest FROM marks").map_err(fault)?;
         let found = query
@@ -618,6 +706,12 @@ impl Store {
             .collect();
         marks.sort_by_key(|(source, _, _)| *source);
         Ok(marks)
+    }
+
+    /// When the source the copy has kept longest was last downloaded, in
+    /// seconds: the oldest mark's time. `None` without marks.
+    pub fn downloaded_at(&self) -> Result<Option<i64>> {
+        self.lock().query_row("SELECT MIN(checked_at) FROM marks", [], |row| row.get(0)).map_err(fault)
     }
 
     pub fn set_mark(&self, source: Source, total: i64, newest: &str) -> Result<()> {
@@ -814,7 +908,7 @@ mod tests {
     fn publish(store: &Store, rows: &[Row]) -> i64 {
         let generation = store.begin().unwrap();
         store.ingest(generation, rows).unwrap();
-        store.publish(generation, 100).unwrap();
+        store.publish(generation, 100, &[]).unwrap();
         generation
     }
 
@@ -953,7 +1047,7 @@ mod tests {
 
         let second = store.begin().unwrap();
         assert_eq!(store.copy_source(first, second, Source::Albums).unwrap(), 150);
-        store.publish(second, 200).unwrap();
+        store.publish(second, 200, &[]).unwrap();
         let status = store.status().unwrap();
         assert_eq!((status.generation, status.items, status.revision), (second, 150, 2));
         let stale = store.query(View::Albums, &Filters::default(), Order::Added, Some(held.as_str()), 100).unwrap_err();
@@ -1177,7 +1271,7 @@ mod tests {
         };
         let store = Store::open(folder.path(), "7").unwrap();
         assert_eq!(store.status().unwrap().generation, published);
-        assert!(store.publish(abandoned, 10).is_err());
+        assert!(store.publish(abandoned, 10, &[]).is_err());
         assert!(store.ingest(abandoned, &[sample(Source::Albums, 3)]).is_err());
         assert_eq!(read_all(&store, View::Albums, &Filters::default(), Order::Added, 100), ["album:0001"]);
         let next = store.begin().unwrap();
@@ -1201,13 +1295,13 @@ mod tests {
             ("folder:a".to_string(), "jazz".to_string(), "folder:b".to_string()),
         ]).unwrap();
         assert!(store.folders().unwrap().is_empty(), "folders show once published");
-        store.publish(first, 100).unwrap();
+        store.publish(first, 100, &[]).unwrap();
         let folders = vec![("folder:a".to_string(), "jazz".to_string()), ("folder:b".to_string(), "Rock".to_string())];
         assert_eq!(store.folders().unwrap(), folders);
         let second = store.begin().unwrap();
         assert_eq!(store.copy_source(first, second, Source::Playlists).unwrap(), 1, "folders are not counted as rows");
         assert_eq!(store.copy_source(first, second, Source::Artists).unwrap(), 2);
-        store.publish(second, 200).unwrap();
+        store.publish(second, 200, &[]).unwrap();
         assert_eq!(store.folders().unwrap(), folders, "copying playlists keeps their folders");
         assert_eq!(store.status().unwrap().items, 3);
 
@@ -1233,5 +1327,65 @@ mod tests {
         assert_eq!(filled["image"], cover);
         assert!(filled.get("image_fallback").is_none());
         assert!(store.artwork("0404").unwrap().is_none());
+    }
+
+    fn mark(source: Source, total: i64, newest: &str, downloaded: bool) -> Mark {
+        Mark { source, total, newest: newest.to_string(), downloaded }
+    }
+
+    #[test]
+    fn a_publish_records_exactly_the_marks_of_its_copy() {
+        let (_folder, store) = open();
+        assert_eq!(store.downloaded_at().unwrap(), None);
+        let first = store.begin().unwrap();
+        store.ingest(first, &[sample(Source::Albums, 1), sample(Source::Albums, 2), sample(Source::Tracks, 1)]).unwrap();
+        assert_eq!(store.count(first).unwrap(), 3, "rows of the generation being built");
+        let published = store
+            .publish(first, 100, &[mark(Source::Albums, 2, "a2", true), mark(Source::Tracks, 1, "t1", true)])
+            .unwrap();
+        assert_eq!(published, 3, "the publish answers the copy's rows");
+        assert_eq!(store.marks().unwrap(), vec![(Source::Albums, 2, "a2".to_string()), (Source::Tracks, 1, "t1".to_string())]);
+        assert_eq!(store.downloaded_at().unwrap(), Some(100));
+
+        // Albums carried over, tracks downloaded again, playlists new.
+        let second = store.begin().unwrap();
+        assert_eq!(store.copy_source(first, second, Source::Albums).unwrap(), 2);
+        store.ingest(second, &[sample(Source::Tracks, 1), sample(Source::Playlists, 1)]).unwrap();
+        store
+            .publish(second, 200, &[mark(Source::Albums, 2, "a2", false), mark(Source::Playlists, 1, "p1", true)])
+            .unwrap();
+        assert_eq!(store.marks().unwrap(), vec![(Source::Albums, 2, "a2".to_string()), (Source::Playlists, 1, "p1".to_string())],
+            "a source left out keeps no mark");
+        assert_eq!(store.downloaded_at().unwrap(), Some(100), "a source carried over keeps the time it was downloaded");
+
+        // A publish that fails after writing changes nothing.
+        let third = store.begin().unwrap();
+        store.ingest(third, &[sample(Source::Albums, 9)]).unwrap();
+        store.fail_next("publish", Failure::new("Library copy: disk I/O error"));
+        assert!(store.publish(third, 300, &[mark(Source::Albums, 1, "a9", true)]).is_err());
+        let status = store.status().unwrap();
+        assert_eq!((status.generation, status.items), (second, 4));
+        assert_eq!(store.marks().unwrap().len(), 2, "the marks are those of the copy still published");
+        assert_eq!(store.downloaded_at().unwrap(), Some(100));
+    }
+
+    #[test]
+    fn copying_a_source_replaces_what_it_had_in_the_new_generation() {
+        let (_folder, store) = open();
+        let first = store.begin().unwrap();
+        store.ingest(first, &[sample(Source::Tracks, 1), sample(Source::Playlists, 1)]).unwrap();
+        store.put_folders(first, &[("folder:a".to_string(), "A".to_string(), String::new())]).unwrap();
+        store.publish(first, 100, &[]).unwrap();
+
+        let second = store.begin().unwrap();
+        store.ingest(second, &[sample(Source::Tracks, 2), sample(Source::Tracks, 3), sample(Source::Playlists, 2)]).unwrap();
+        store.put_folders(second, &[("folder:b".to_string(), "B".to_string(), String::new())]).unwrap();
+        assert_eq!(store.copy_source(first, second, Source::Tracks).unwrap(), 1);
+        assert_eq!(store.copy_source(first, second, Source::Playlists).unwrap(), 1);
+        assert_eq!(store.copy_source(0, second, Source::Mixes).unwrap(), 0, "from no copy a source stays empty");
+        store.publish(second, 200, &[]).unwrap();
+        assert_eq!(read_all(&store, View::Tracks, &Filters::default(), Order::Added, 100), ["track:0001"]);
+        assert_eq!(read_all(&store, View::Playlists, &Filters::default(), Order::Title, 100), ["playlist:0001"]);
+        assert_eq!(store.folders().unwrap(), [("folder:a".to_string(), "A".to_string())]);
     }
 }
