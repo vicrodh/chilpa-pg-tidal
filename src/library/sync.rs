@@ -18,7 +18,8 @@
 //! - Refused, Broken and Limit fail one source: it keeps the rows the
 //!   published copy has for it (none on a first sync) and loses its mark,
 //!   the rest of the round publishes, and the source is fetched again in the
-//!   next round, after a wait.
+//!   next round, after a wait. A refresh or a change of the user's own
+//!   (`Progress::dirty`) ends any wait but a limit.
 //! - Local (the copy could not be read or written) drops the round being
 //!   built, never the published copy; Moved (the generation was dropped or
 //!   another was published) checks again at once, three times in a row at most.
@@ -94,7 +95,7 @@ const MAX_RESTARTS: u32 = 3;
 
 const TOO_LARGE: &str = "This collection is too large to load at once.";
 const TOO_MANY_FOLDERS: &str = "The folder collection exceeds the current limit.";
-/// A favorites list without its length, or one that ended before it.
+/// A favorites list that does not say how long it is.
 const INCOMPLETE: &str = "Tidal returned an incomplete list.";
 const SIGN_IN_AGAIN: &str = "Sign in to Tidal again.";
 const NOT_SAVED: &str = "The library copy could not be saved.";
@@ -359,24 +360,30 @@ fn doubled(first: i64, cap: i64, times: u32) -> i64 {
 }
 
 /// No request starts before `end`, in seconds. `length` is how long the wait
-/// was; `class` what started it.
+/// was; `class` what started it; `firm` when a refresh may end it.
 #[derive(Clone, Copy, Debug)]
 struct Wait {
     end: i64,
     length: i64,
     class: Class,
+    /// Until when no refresh or change of the user's own ends the wait: the
+    /// end of a limit Tidal set, which every request waits for.
+    firm: i64,
 }
 
 impl Wait {
     fn starting(at: i64, length: i64, class: Class) -> Wait {
-        Wait { end: at + length, length, class }
+        let firm = if class == Class::Limited { at + length } else { at };
+        Wait { end: at + length, length, class, firm }
     }
 
     /// Whether the wait still runs at `now`. A clock moved back never makes
     /// it longer than its length from `now`.
     fn running(&mut self, now: i64) -> bool {
-        if self.end - now > self.length {
-            self.end = now + self.length;
+        let over = self.end - now - self.length;
+        if over > 0 {
+            self.end -= over;
+            self.firm -= over;
         }
         self.end > now
     }
@@ -454,6 +461,8 @@ pub struct Progress {
     again: bool,
     /// The wait every request of a round (and every picture) respects.
     wait: Option<Wait>,
+    /// A change of the user's own arrived since the last step.
+    nudged: bool,
     /// Limited (without a wait of its own), Server and Unreached failures
     /// since the last answer: the index of their doubling waits.
     transient_streak: u32,
@@ -493,10 +502,13 @@ pub struct StepReport {
 }
 
 impl Progress {
-    /// Marks a source to download again at the next check, even if its marks
-    /// did not move. During a sync it stays marked for the round after it.
+    /// Marks a source the user's own action changed: the next check
+    /// downloads it even if its marks did not move, and the next step ends
+    /// any wait but a limit, as a refresh does (without its full download).
+    /// During a sync it stays marked for the round after it.
     pub fn dirty(&mut self, source: Source) {
         self.dirty_sources.insert(source);
+        self.nudged = true;
     }
 
     /// Forgets everything, as for another account. A generation left
@@ -509,6 +521,15 @@ impl Progress {
         let forced = std::mem::take(&mut self.again);
         self.check =
             Some(Check { dirty: std::mem::take(&mut self.dirty_sources), forced, marks: Vec::new(), failure: None });
+    }
+
+    /// The token check passed. An error that waits came from the account or
+    /// its token (`hold` sets no other), so it no longer stands; the request
+    /// that follows sets it again if Tidal still refuses the account.
+    fn token_ready(&mut self) {
+        if matches!(self.error, Some((Kind::Waiting, _))) {
+            self.error = None;
+        }
     }
 
     /// A request got a 2xx answer.
@@ -626,7 +647,13 @@ impl Progress {
             _ if self.published.0 == 0 => self.error = Some((Kind::Waiting, verdict.text)),
             _ => {}
         }
-        self.wait = Some(Wait::starting(at, length, class));
+        let wait = Wait::starting(at, length, class);
+        self.wait = Some(match self.wait {
+            // A limited picture after a round that ended with a longer wait
+            // in this step: the round's wait stays, firm until the limit ends.
+            Some(round) if class == Class::Limited && round.end > wait.end => Wait { firm: wait.end, ..round },
+            _ => wait,
+        });
     }
 
     fn report(&self, now: i64) -> StepReport {
@@ -680,16 +707,19 @@ fn store_fault(failure: Failure) -> Halt {
 /// Runs one step of the sync of `store`'s account. `user` is that account,
 /// `store.user()`, the same one the remote was made for. `now` is in seconds
 /// since the epoch; `force` asks for a check even when the copy is current,
-/// and ends any wait but a limited one. The caller holds `progress` under its
-/// lock for the whole call (module docs).
+/// and ends any wait but a limit, as a source marked dirty since the last
+/// step does. The caller holds `progress` under its lock for the whole call
+/// (module docs).
 pub fn advance(remote: &dyn Remote, store: &Store, progress: &mut Progress, user: &str, now: i64,
                force: bool) -> StepReport {
     debug_assert_eq!(store.user(), user, "a sync step fills its own account's copy");
     if force {
         progress.again = true;
     }
+    // A refresh or a change of the user's own ends a wait, past any limit in it.
+    let ends = std::mem::take(&mut progress.nudged) || force;
     if let Some(wait) = progress.wait.as_mut() {
-        if wait.running(now) && !(force && wait.class != Class::Limited) {
+        if wait.running(now) && !(ends && now >= wait.firm) {
             return progress.report(now);
         }
     }
@@ -748,7 +778,7 @@ impl Step<'_> {
 
     /// Counts a request about to start and gives its deadline. The step's
     /// first request checks the token first.
-    fn request(&mut self) -> std::result::Result<Instant, Halt> {
+    fn request(&mut self, progress: &mut Progress) -> std::result::Result<Instant, Halt> {
         if !self.can_request() {
             return Err(Halt::Spent);
         }
@@ -757,6 +787,7 @@ impl Step<'_> {
             if let Err(failure) = self.remote.ready() {
                 return Err(Halt::Fault(classify(&failure, Phase::Token), Phase::Token));
             }
+            progress.token_ready();
             if !self.can_request() {
                 return Err(Halt::Spent);
             }
@@ -797,7 +828,7 @@ impl Step<'_> {
         loop {
             let read = progress.check.as_ref().expect(CHECKING).marks.len();
             let Some(&source) = Source::ALL.get(read) else { break };
-            let deadline = self.request()?;
+            let deadline = self.request(progress)?;
             let favorites = matches!(source, Source::Albums | Source::Artists | Source::Tracks);
             let outcome = match self.remote.mark(source, deadline) {
                 Ok((total, newest)) => {
@@ -836,14 +867,19 @@ impl Step<'_> {
 
     /// With every mark read: starts a generation for the sources whose marks
     /// moved or that are dirty, or records the check. A refresh of a copy
-    /// holding a source downloaded `REFETCH_SECONDS` ago downloads them all.
+    /// holding a source downloaded `REFETCH_SECONDS` ago or more (or in the
+    /// future) downloads them all.
     fn start_round(&mut self, progress: &mut Progress) -> std::result::Result<(), Halt> {
         let known = self.store.marks().map_err(store_fault)?;
         let generation = progress.published.0;
         let check = progress.check.as_ref().expect(CHECKING);
         let full = check.forced
             && generation != 0
-            && self.store.downloaded_at().map_err(store_fault)?.is_some_and(|at| self.now - at >= REFETCH_SECONDS);
+            && self
+                .store
+                .downloaded_at()
+                .map_err(store_fault)?
+                .is_some_and(|at| !(0..REFETCH_SECONDS).contains(&(self.now - at)));
         let failed: BTreeSet<Source> =
             check.marks.iter().filter(|(_, mark)| mark.is_none()).map(|(source, _)| *source).collect();
         let marks: Vec<(Source, i64, String)> = check
@@ -951,22 +987,20 @@ impl Step<'_> {
     /// One page of favorites. Returns whether the source is complete.
     fn favorites(&mut self, progress: &mut Progress, source: Source) -> std::result::Result<bool, Halt> {
         let offset = progress.work.as_ref().expect(WORKING).offset;
-        let deadline = self.request()?;
+        let deadline = self.request(progress)?;
         let page = match self.remote.favorites(source.id(), offset, SYNC_PAGE, deadline) {
             Ok(page) => page,
             Err(failure) => return self.source_failed(progress, classify(&failure, Phase::Request), Phase::Request),
         };
         progress.answered();
-        // A favorites page always says how long the list is, and a list has
-        // entries up to that length: anything else would end it short.
+        // A favorites page always says how long the list is. An empty page
+        // still ends the list before that length: Tidal counts entries it
+        // never pages, such as unavailable ones.
         let Some(total) = page.total else {
             return self.fail_source(progress, Class::Broken, INCOMPLETE);
         };
         if total > MAX_SOURCE_ROWS {
             return self.fail_source(progress, Class::Limit, TOO_LARGE);
-        }
-        if page.items.is_empty() && offset < total {
-            return self.fail_source(progress, Class::Broken, INCOMPLETE);
         }
         let rows: Vec<Row> = page.items.iter().filter_map(|entry| row(source, entry, self.user, "")).collect();
         let work = progress.work.as_mut().expect(WORKING);
@@ -993,7 +1027,7 @@ impl Step<'_> {
                 None => return Ok(true),
             }
         };
-        let deadline = self.request()?;
+        let deadline = self.request(progress)?;
         let phase = if folder == ROOT { Phase::Request } else { Phase::Subfolder };
         let page = match self.remote.folder(&folder, offset, FOLDER_PAGE, deadline) {
             Ok(page) => {
@@ -1064,7 +1098,7 @@ impl Step<'_> {
     /// One page of saved mixes. Returns whether the source is complete.
     fn mixes(&mut self, progress: &mut Progress) -> std::result::Result<bool, Halt> {
         let cursor = progress.work.as_ref().expect(WORKING).cursor.clone();
-        let deadline = self.request()?;
+        let deadline = self.request(progress)?;
         let page = match self.remote.mixes(cursor.as_deref(), deadline) {
             Ok(page) => page,
             Err(failure) => return self.source_failed(progress, classify(&failure, Phase::Request), Phase::Request),
@@ -1118,8 +1152,9 @@ impl Step<'_> {
     /// cannot list or record pictures fails nothing.
     fn artwork(&mut self, progress: &mut Progress) -> std::result::Result<(), Halt> {
         let now = self.now;
-        // A round that ended with a wait this step asks nothing more.
-        if progress.wait.is_some()
+        // A round that ended with a wait this step leaves its requests to the
+        // pictures; a limit Tidal set does not.
+        if progress.wait.is_some_and(|wait| wait.class == Class::Limited)
             || progress.artwork_rest.is_some_and(|until| until > now)
             || progress.artwork_wait.as_mut().is_some_and(|wait| wait.running(now))
             || !self.can_request()
@@ -1142,7 +1177,7 @@ impl Step<'_> {
             return Ok(());
         }
         for artist in artists {
-            let deadline = match self.request() {
+            let deadline = match self.request(progress) {
                 Ok(deadline) => deadline,
                 Err(Halt::Spent) => return Ok(()),
                 Err(halt) => return Err(halt),
@@ -2603,24 +2638,19 @@ mod tests {
     // Lists that end short.
 
     #[test]
-    fn an_empty_favorites_page_before_its_total_is_broken() {
+    fn an_empty_favorites_page_before_its_total_ends_the_source() {
+        // Tidal's total counts entries it never pages, such as unavailable ones.
         let (_folder, store) = open();
         let remote = FakeRemote::new(library());
         remote.lock().short.push("favorites:tracks:500".to_string());
         let mut progress = Progress::default();
         let last = sync(&remote, &store, &mut progress, NOW).pop().unwrap();
-        assert_eq!(last.error.as_deref(), Some(INCOMPLETE));
-        assert_eq!(rows_of(&store, Source::Tracks), 0, "no part of the list is published");
-        assert!(!marked(&store, Source::Tracks));
-
-        remote.lock().short.clear();
-        let before = remote.calls().len();
-        let last = sync(&remote, &store, &mut progress, NOW + ERROR_RETRY_SECONDS).pop().unwrap();
-        assert!(last.error.is_none());
-        let calls = calls_since(&remote, before);
-        assert_eq!(times(&calls, "favorites:tracks:0"), 1, "the next round downloads it whole");
-        assert_eq!(times(&calls, "favorites:tracks:500"), 1);
-        assert_eq!(rows_of(&store, Source::Tracks), 900);
+        assert!(last.error.is_none(), "{last:?}");
+        assert!(last.retry_after_ms.is_none(), "{last:?}");
+        assert_eq!(rows_of(&store, Source::Tracks), 500, "what the pages listed is published");
+        assert!(marked(&store, Source::Tracks), "the source ended normally");
+        assert_eq!(store.status().unwrap().items, LIBRARY_ROWS - 400);
+        assert_eq!(times(&remote.calls(), "favorites:tracks:500"), 1, "the empty page is the list's end");
     }
 
     #[test]
@@ -3507,5 +3537,154 @@ mod tests {
             assert_eq!(remote.calls().len(), calls, "{name}");
             assert!(store.artwork("2000").unwrap().is_none(), "{name}: no picture recorded");
         }
+    }
+
+    // A sign-in that holds again, a change inside a failed round's wait,
+    // pictures after a failed round, and a clock moved back.
+
+    #[test]
+    fn a_current_token_clears_the_sign_in_error() {
+        for copy in [false, true] {
+            for (name, busy) in [("503", server()), ("429", limited(5000))] {
+                let (_folder, store) = open();
+                let remote = FakeRemote::new(library());
+                let mut progress = Progress::default();
+                let mut now = NOW;
+                if copy {
+                    sync(&remote, &store, &mut progress, now);
+                    now += FRESH_SECONDS;
+                }
+                remote.fail_token(signed_out());
+                let signed_off = step(&remote, &store, &mut progress, now);
+                assert_eq!(signed_off.error.as_deref(), Some(SIGN_IN_AGAIN), "{name}, copy {copy}");
+                // The user signs in again, and Tidal is busy.
+                remote.fail("mark:albums", busy);
+                let readies = remote.readies();
+                let held = step(&remote, &store, &mut progress, now + ACCOUNT_RETRY_SECONDS);
+                assert_eq!(remote.readies(), readies + 1, "{name}, copy {copy}: the token was checked");
+                assert!(held.updating && held.retry_after_ms.is_some(), "{name}, copy {copy}: the round waits: {held:?}");
+                assert!(held.error.is_none(), "{name}, copy {copy}: the account is fine now: {held:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_change_of_the_users_own_ends_a_failed_rounds_wait() {
+        let (_folder, store) = open();
+        let remote = FakeRemote::new(library());
+        let mut progress = Progress::default();
+        sync(&remote, &store, &mut progress, NOW);
+        // Tidal keeps refusing the tracks until a round waits 300 s.
+        let mut now = NOW + FRESH_SECONDS;
+        loop {
+            remote.fail("mark:tracks", refused());
+            let last = sync(&remote, &store, &mut progress, now).pop().unwrap();
+            let wait = (last.retry_after_ms.expect("a wait") / 1000) as i64;
+            if wait == ERROR_CAP_SECONDS {
+                break;
+            }
+            now += wait;
+        }
+        let before = remote.calls().len();
+        step(&remote, &store, &mut progress, now + 1);
+        assert_eq!(remote.calls().len(), before, "inside the wait nothing is asked");
+        // A new favorite, a second into the wait.
+        remote.lock().albums.insert(0, album(450));
+        progress.dirty(Source::Albums);
+        remote.fail("mark:tracks", refused());
+        let reports = sync(&remote, &store, &mut progress, now + 1);
+        let calls = calls_since(&remote, before);
+        assert_eq!(marks_read(&calls), 5, "the change starts a round at once: {calls:?}");
+        assert_eq!(times(&calls, "favorites:albums:0"), 1);
+        assert_eq!(times(&calls, "favorites:artists:0"), 0, "a change is no refresh: the rest is not downloaded again");
+        assert!(lists(&store, View::Albums, "album:1450"), "the new favorite shows up");
+        assert_eq!(reports.last().unwrap().retry_after_ms, Some(ERROR_CAP_SECONDS as u64 * 1000), "the tracks still fail");
+
+        // A limit Tidal set is waited for all the same.
+        let (_folder, store) = open();
+        let remote = FakeRemote::new(library());
+        let mut progress = Progress::default();
+        sync(&remote, &store, &mut progress, NOW);
+        remote.fail("mark:albums", limited(60_000));
+        step(&remote, &store, &mut progress, NOW + FRESH_SECONDS);
+        progress.dirty(Source::Albums);
+        let before = remote.calls().len();
+        step(&remote, &store, &mut progress, NOW + FRESH_SECONDS + 1);
+        assert_eq!(remote.calls().len(), before, "a change does not end a limit");
+        step(&remote, &store, &mut progress, NOW + FRESH_SECONDS + 60);
+        assert_eq!(remote.calls().get(before).map(String::as_str), Some("mark:albums"));
+    }
+
+    /// A copy with no artists, then one without a picture added at Tidal.
+    fn copy_then_pictureless_artist() -> (TempDir, Store, FakeRemote, Progress) {
+        let (folder, store) = open();
+        let remote = FakeRemote::new(pictureless(0));
+        let mut progress = Progress::default();
+        sync(&remote, &store, &mut progress, NOW);
+        remote.lock().artists.push(artist(0, false));
+        remote.lock().covers.insert("2000".to_string(), Some(COVER.to_string()));
+        (folder, store, remote, progress)
+    }
+
+    #[test]
+    fn a_round_that_fails_a_source_leaves_its_spare_requests_to_pictures() {
+        let (_folder, store, remote, mut progress) = copy_then_pictureless_artist();
+        remote.fail("mark:albums", refused());
+        // The refused mark ends its step; the next one ends the round. No
+        // picture is looked up while a round runs, so any lookup comes from
+        // the step that published.
+        let refused_step = step(&remote, &store, &mut progress, NOW + FRESH_SECONDS);
+        assert!(refused_step.updating && generation(&store) == 1, "the round goes on: {refused_step:?}");
+        assert_eq!(times(&remote.calls(), "cover:2000"), 0);
+        let report = step(&remote, &store, &mut progress, NOW + FRESH_SECONDS);
+        assert_eq!(generation(&store), 2, "the round published the new artist");
+        assert_eq!(report.error.as_deref(), Some("This account cannot access this content."));
+        assert_eq!(report.retry_after_ms, Some(10_000), "the round failed the albums");
+        assert_eq!(times(&remote.calls(), "cover:2000"), 1, "the step's spare requests look up the picture");
+        assert_eq!(store.artwork("2000").unwrap().and_then(|artwork| artwork.image).as_deref(), Some(COVER));
+    }
+
+    #[test]
+    fn a_limited_picture_after_a_failed_round_keeps_the_round_wait() {
+        let (_folder, store, remote, mut progress) = copy_then_pictureless_artist();
+        remote.fail("mark:albums", refused());
+        remote.fail("cover:2000", limited(2000));
+        let start = NOW + FRESH_SECONDS;
+        // The refused mark ends its step; the next one publishes and looks up
+        // the picture.
+        step(&remote, &store, &mut progress, start);
+        let report = step(&remote, &store, &mut progress, start);
+        assert_eq!(generation(&store), 2, "the round published");
+        assert_eq!(times(&remote.calls(), "cover:2000"), 1);
+        assert_eq!(report.retry_after_ms, Some(10_000), "the round's wait stays");
+        let before = remote.calls().len();
+        forced(&remote, &store, &mut progress, start + 1);
+        progress.dirty(Source::Albums);
+        step(&remote, &store, &mut progress, start + 1);
+        assert_eq!(remote.calls().len(), before, "inside the limit neither a refresh nor a change asks");
+        step(&remote, &store, &mut progress, start + 5);
+        assert_eq!(remote.calls().len(), before, "past the limit the round's wait still runs");
+        forced(&remote, &store, &mut progress, start + 5);
+        assert_eq!(remote.calls().get(before).map(String::as_str), Some("mark:albums"), "and a refresh ends it");
+    }
+
+    #[test]
+    fn a_refresh_after_the_clock_moved_back_refetches_every_source() {
+        let (_folder, store) = open();
+        let remote = FakeRemote::new(library());
+        let mut progress = Progress::default();
+        sync(&remote, &store, &mut progress, NOW);
+        let before = remote.calls().len();
+        forced(&remote, &store, &mut progress, NOW - 3600);
+        let reports = sync(&remote, &store, &mut progress, NOW - 3600);
+        assert!(reports.iter().all(|report| report.error.is_none()));
+        let calls = calls_since(&remote, before);
+        for page in ["favorites:albums:0", "favorites:artists:0", "favorites:tracks:0", "favorites:tracks:500",
+                     "folder:root:0", "mixes:"] {
+            assert_eq!(times(&calls, page), 1, "a copy downloaded in the future is downloaded again: {page}");
+        }
+        assert_eq!(generation(&store), 2);
+        assert_eq!(store.status().unwrap().items, LIBRARY_ROWS);
+        assert_eq!(store.downloaded_at().unwrap(), Some(NOW - 3600));
     }
 }

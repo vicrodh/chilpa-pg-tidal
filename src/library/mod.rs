@@ -138,8 +138,13 @@ impl Library {
             return Err(stale(selection));
         }
         // The host drops the rows of a reply that carries an error, so the
-        // sync's error is told only while there is no copy to show.
-        let error = if status.generation == 0 { report.error.as_deref().map(|text| tr(locale, text)) } else { None };
+        // sync's error is told only while the copy has no rows to show: none
+        // published yet, or one published empty.
+        let error = if status.generation == 0 || status.items == 0 {
+            report.error.as_deref().map(|text| tr(locale, text))
+        } else {
+            None
+        };
         let folders = if view == View::Playlists { copy.store.folders().unwrap_or_default() } else { Vec::new() };
         let filters = presented(&selection.filters);
         let order = selection.order.value();
@@ -305,7 +310,6 @@ mod tests {
         artists: Vec<Value>,
         tracks: Vec<Value>,
         playlists: Vec<Value>,
-        mixes: Vec<Value>,
         offline: bool,
         /// Every read asked, answered or not.
         calls: usize,
@@ -313,7 +317,8 @@ mod tests {
         token: Option<Failure>,
         /// Token checks made.
         readies: usize,
-        /// Sources whose marks Tidal refuses, and how.
+        /// Sources whose marks Tidal refuses, and how. Mixes answer as
+        /// `TidalRemote` does: nothing, without a request.
         refused: Vec<(Source, Failure)>,
     }
 
@@ -387,11 +392,13 @@ mod tests {
         }
 
         fn mixes(&self, _cursor: Option<&str>, _deadline: Instant) -> Result<SourcePage> {
-            let fake = self.answer()?;
-            Ok(SourcePage { items: fake.mixes.clone(), total: None, next: None })
+            Ok(SourcePage::default())
         }
 
         fn mark(&self, source: Source, _deadline: Instant) -> Result<(i64, String)> {
+            if source == Source::Mixes {
+                return Ok((0, String::new()));
+            }
             let fake = self.answer()?;
             if let Some((_, failure)) = fake.refused.iter().find(|(refused, _)| *refused == source) {
                 return Err(failure.clone());
@@ -400,8 +407,7 @@ mod tests {
                 Source::Albums => &fake.albums,
                 Source::Artists => &fake.artists,
                 Source::Tracks => &fake.tracks,
-                Source::Playlists => &fake.playlists,
-                Source::Mixes => &fake.mixes,
+                _ => &fake.playlists,
             };
             Ok((items.len() as i64, newest(items)))
         }
@@ -431,18 +437,14 @@ mod tests {
             "data": {"uuid": format!("pl-{n}"), "title": format!("Playlist {n}"), "creator": {"id": 7}, "type": "USER"}})
     }
 
-    fn mix(n: usize) -> Value {
-        json!({"id": format!("mx{n:03}"), "mixType": "DISCOVERY_MIX", "title": format!("Mix {n}"), "dateAdded": ADDED})
-    }
-
-    /// Six albums, three artists, four tracks, three playlists and two mixes.
+    /// Six albums, three artists, four tracks and three playlists; no mixes,
+    /// as Tidal gives none today.
     fn collection() -> Fake {
         Fake {
             albums: (1..=6).map(album).collect(),
             artists: (1..=3).map(artist).collect(),
             tracks: (1..=4).map(track).collect(),
             playlists: (1..=3).map(playlist).collect(),
-            mixes: (1..=2).map(mix).collect(),
             ..Fake::default()
         }
     }
@@ -532,7 +534,8 @@ mod tests {
             assert_eq!(active.len(), 1, "{id}");
             assert_eq!(active[0]["ref"], format!("library:{id}"));
             assert_eq!(answer["show_tabs"], view == View::All, "{id}");
-            assert!(!answer["items"].as_array().unwrap().is_empty(), "{id} lists its rows");
+            let listed = !answer["items"].as_array().unwrap().is_empty();
+            assert_eq!(listed, view != View::Mixes, "{id} lists its rows; mixes have none yet");
             assert!(answer["next"].is_null(), "{id} fits one page");
             assert_eq!(answer["has_more"], false, "{id}");
             assert_eq!(revision(&answer).0, 1, "{id}");
@@ -701,10 +704,12 @@ mod tests {
     }
 
     #[test]
-    fn a_first_sync_failure_reaches_the_reply_translated() {
+    fn a_first_sync_that_publishes_no_rows_reaches_the_reply_translated() {
+        // Mixes never fail today, so a first sync where every other source is
+        // refused publishes a copy with no rows; the error is still told.
         let setup = setup(collection());
         let text = "Tidal did not accept the sign-in. Try again.";
-        for source in Source::ALL {
+        for source in Source::ALL.into_iter().filter(|source| *source != Source::Mixes) {
             let mut refusal = Failure::new(text);
             refusal.status = Some(403);
             setup.remote.refuse(source, refusal);
@@ -717,10 +722,42 @@ mod tests {
             }
         }
         assert_eq!(answer["updating"], false, "{answer}");
-        assert_eq!(answer["loading"], true, "nothing was published: {answer}");
+        assert_eq!(revision(&answer).0, 1, "an empty copy was published: {answer}");
+        assert!(refs(&answer).is_empty());
         assert_eq!(answer["error"], tr("es", text), "{answer}");
         assert_ne!(answer["error"], text, "the catalog translates it");
-        assert!(refs(&answer).is_empty());
+    }
+
+    #[test]
+    fn a_first_sync_waiting_for_a_sign_in_says_so() {
+        let setup = setup(collection());
+        setup.remote.fail_token(Failure::new("Sign in to Tidal first.").code(-32001).outcome("no token"));
+        let answer = page(&setup.library, json!({"ref": "library:all"}));
+        assert_eq!(answer["loading"], true, "nothing was published: {answer}");
+        assert_eq!(answer["error"], "Sign in to Tidal again.", "{answer}");
+        assert_eq!(answer["updating"], true, "the round waits for the account: {answer}");
+        assert_eq!(answer["retry_after_ms"], 30_000);
+    }
+
+    #[test]
+    fn a_change_runs_a_round_inside_a_failed_rounds_wait() {
+        let setup = setup(collection());
+        publish(&setup.library);
+        let mut refusal = Failure::new("This account cannot access this content.");
+        refusal.status = Some(403);
+        setup.remote.refuse(Source::Tracks, refusal);
+        setup.library.changed(Source::Tracks);
+        let failed = publish(&setup.library);
+        assert!(failed["retry_after_ms"].as_u64().is_some_and(|ms| ms > 0), "the failed round waits: {failed}");
+        let calls = setup.remote.calls();
+        page(&setup.library, json!({"ref": "library:albums"}));
+        assert_eq!(setup.remote.calls(), calls, "inside the wait nothing is asked");
+        setup.remote.0.lock().unwrap().albums.insert(0, album(7));
+        setup.library.changed(Source::Albums);
+        publish(&setup.library);
+        assert!(setup.remote.calls() > calls, "the change ran a round at once");
+        let albums = page(&setup.library, json!({"ref": "library:albums"}));
+        assert!(refs(&albums).contains(&"album:7".to_string()), "the new favorite shows up: {albums}");
     }
 
     #[test]
