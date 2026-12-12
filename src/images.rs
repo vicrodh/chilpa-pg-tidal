@@ -3,7 +3,7 @@
 use crate::json::{at, first, int_at};
 use serde_json::Value;
 
-const HOST_PREFIX: &str = "https://resources.tidal.com/";
+const TRUSTED_DOMAIN: &str = "tidal.com";
 const IMAGE_ROOT: &str = "https://resources.tidal.com/images";
 /// Smallest width a mix image may have to serve a card.
 const MIX_CARD_MIN_WIDTH: i64 = 640;
@@ -15,9 +15,15 @@ pub enum ImageUse {
     Header,
 }
 
-/// Only the one image host the manifest allows, over https.
+/// An https URL on `tidal.com` or one of its subdomains, the domain the manifest approves.
 pub fn trusted(url: &str) -> bool {
-    url.starts_with(HOST_PREFIX)
+    let Some(rest) = url.strip_prefix("https://") else { return false };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.contains('@') {
+        return false;
+    }
+    let host = authority.split(':').next().unwrap_or("").to_ascii_lowercase();
+    host == TRUSTED_DOMAIN || host.ends_with(&format!(".{TRUSTED_DOMAIN}"))
 }
 
 pub fn image_url(value: &Value, kind: &str, usage: ImageUse) -> String {
@@ -28,7 +34,8 @@ pub fn image_url(value: &Value, kind: &str, usage: ImageUse) -> String {
 fn image_candidates(value: &Value, kind: &str, usage: ImageUse) -> Option<String> {
     let pick = |card: &'static str, header: &'static str| if usage == ImageUse::Card { card } else { header };
     match kind {
-        "artist" => candidate(at(value, "picture"), "750x750", usage),
+        "artist" => candidate(at(value, "picture"), "750x750", usage)
+            .or_else(|| candidate(at(value, "selectedAlbumCoverFallback"), pick("640x640", "1280x1280"), usage)),
         "album" => candidate(at(value, "cover"), pick("640x640", "1280x1280"), usage),
         "track" => candidate(at(value, "cover"), pick("640x640", "1280x1280"), usage)
             .or_else(|| image_candidates(at(value, "album"), "album", usage)),
@@ -52,7 +59,7 @@ fn candidate(field: &Value, size: &str, usage: ImageUse) -> Option<String> {
 fn listed_image(images: &Value, usage: ImageUse) -> Option<String> {
     let entries: Vec<&Value> = match images {
         Value::Array(items) => items.iter().collect(),
-        Value::Object(fields) if at(images, "url").is_string() => vec![images],
+        Value::Object(_) if at(images, "url").is_string() => vec![images],
         Value::Object(fields) => fields.values().collect(),
         _ => return None,
     };
@@ -148,5 +155,35 @@ mod tests {
     fn a_playlist_cover_or_picture_fallback_uses_the_sizes_tidal_serves() {
         assert_eq!(image_url(&json!({"cover": "ab-cd"}), "playlist", ImageUse::Header), "https://resources.tidal.com/images/ab/cd/1280x1280.jpg");
         assert_eq!(image_url(&json!({"picture": "aa-bb"}), "playlist", ImageUse::Card), "https://resources.tidal.com/images/aa/bb/750x750.jpg");
+    }
+
+    #[test]
+    fn trust_is_the_tidal_domain_over_https_and_nothing_else() {
+        assert!(trusted("https://images.tidal.com/0/x.jpg?token=ab"));
+        assert!(trusted("https://resources.tidal.com/images/a/b/640x640.jpg"));
+        assert!(trusted("https://Images.Tidal.com:443/x"));
+        for url in ["http://images.tidal.com/x", "https://evil.com/x", "https://tidal.com.evil.com/x",
+            "https://images.tidal.com@evil.com/x", "https://eviltidal.com/x", "https://evil.com/?https://tidal.com/"] {
+            assert!(!trusted(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn an_artist_without_a_picture_uses_the_album_fallback() {
+        let artist = json!({"picture": null, "selectedAlbumCoverFallback": "ab-cd"});
+        assert_eq!(image_url(&artist, "artist", ImageUse::Card), "https://resources.tidal.com/images/ab/cd/640x640.jpg");
+        assert_eq!(image_url(&artist, "artist", ImageUse::Header), "https://resources.tidal.com/images/ab/cd/1280x1280.jpg");
+    }
+
+    #[test]
+    fn a_v2_mix_uses_its_medium_card_and_large_header() {
+        let entry = |size: &str, width: i64| json!({"size": size, "width": width, "height": width,
+            "url": format!("https://images.tidal.com/0/{width}.jpg?token=x")});
+        let home = json!({"mixImages": [entry("SMALL", 320), entry("LARGE", 1500), entry("MEDIUM", 640)]});
+        let saved = json!({"images": {"SMALL": entry("SMALL", 320), "MEDIUM": entry("MEDIUM", 640), "LARGE": entry("LARGE", 1500)}});
+        for mix in [home, saved] {
+            assert_eq!(image_url(&mix, "mix", ImageUse::Card), "https://images.tidal.com/0/640.jpg?token=x");
+            assert_eq!(image_url(&mix, "mix", ImageUse::Header), "https://images.tidal.com/0/1500.jpg?token=x");
+        }
     }
 }
