@@ -204,6 +204,7 @@ impl Library {
                 json!({"title": title(*tab, locale), "ref": format!("library:{}", tab.id()), "active": *tab == view})
             })
             .collect();
+        let updating = report.updating || held;
         let mut reply = json!({
             "title": title(view, locale),
             "library": true,
@@ -218,8 +219,9 @@ impl Library {
             "has_more": page.has_more,
             "revision": format!("{}:{}", status.generation, status.revision),
             "loading": status.generation == 0,
-            "updating": report.updating || held,
-            "sync_loaded": report.loaded,
+            "updating": updating,
+            // Only a sync that is building the copy has a count to show.
+            "sync_loaded": if updating { json!(report.loaded) } else { Value::Null },
             "error": error,
             "offline": report.offline,
             "retry_after_ms": report.retry_after_ms,
@@ -630,7 +632,7 @@ mod tests {
             assert_eq!(revision(&answer).0, 1, "{id}");
             assert_eq!(answer["loading"], false, "{id}");
             assert_eq!(answer["updating"], false, "{id}");
-            assert!(answer["sync_loaded"].is_u64(), "{id}");
+            assert!(answer["sync_loaded"].is_null(), "{id} is not syncing");
             assert!(answer.get("refresh_after_ms").is_none(), "{id} is not updating");
             assert!(answer["error"].is_null(), "{id}");
             assert_eq!(answer["offline"], false, "{id}");
@@ -992,6 +994,17 @@ mod tests {
         assert_eq!(answer["updating"], true);
         assert!(answer["refresh_after_ms"].as_u64().unwrap() >= 250);
         assert_eq!(setup.remote.calls(), calls, "no step runs while another one holds the account");
+    }
+
+    #[test]
+    fn sync_loaded_is_a_number_only_while_a_sync_is_in_progress() {
+        let setup = setup(collection());
+        let syncing = page(&setup.library, json!({"ref": "library:all"}));
+        assert_eq!(syncing["updating"], true, "{syncing}");
+        assert!(syncing["sync_loaded"].is_u64(), "a sync in progress counts what it loaded: {syncing}");
+        let idle = publish(&setup.library);
+        assert_eq!(idle["updating"], false, "{idle}");
+        assert!(idle["sync_loaded"].is_null(), "a published, idle library has no count: {idle}");
     }
 
     #[test]
