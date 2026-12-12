@@ -2,7 +2,7 @@
 
 use crate::catalog::Catalog;
 use crate::i18n::{tr, tr_with};
-use crate::items::{card, ident, reference, shelf, unbox};
+use crate::items::{card, header_card, ident, reference, shelf, unbox};
 use crate::json::{at, int_at, list_at, sha256_hex, str_at, text};
 use crate::state::{Failure, Result};
 use serde_json::{json, Value};
@@ -79,7 +79,7 @@ pub fn playlist(catalog: &Catalog, key: &str) -> Result<Value> {
         if batch.is_empty() || !more { break; }
         if offset >= LIMIT { break; }
     }
-    let mut header = card(&raw, Some("playlist"), "");
+    let mut header = header_card(&raw, Some("playlist"), "");
     let locale = catalog.locale();
     header["ref"] = json!(format!("recommendations:{key}"));
     header["title"] = json!(tr_with(&locale, "Recommendations for {name}", &[("name", str_at(&raw, "title"))]));

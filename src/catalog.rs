@@ -5,7 +5,7 @@ use crate::credits::Credits;
 use crate::descriptions::description;
 use crate::folders::collection as folder_collection;
 use crate::i18n::{tr, tr_with};
-use crate::items::{card, ident, reference, shelf, unbox};
+use crate::items::{card, header_card, ident, reference, shelf, unbox};
 use crate::json::{at, dumps_spaced, first, fold, int_at, list_at, param_int, quote_all, sha256_hex, str_at, text, truthy, unquote};
 use crate::state::{Cache, Failure, Result};
 use serde_json::{json, Map, Value};
@@ -232,7 +232,7 @@ impl Catalog {
         }).collect();
         let rows = track_context(rows, &format!("album:{key}"));
         let total = rows.len();
-        Ok(json!({"album": card(&raw, Some("album"), ""), "tracks": rows, "total": total}))
+        Ok(json!({"album": header_card(&raw, Some("album"), ""), "tracks": rows, "total": total}))
     }
 
     pub fn artist(&self, params: &Value) -> Result<Value> {
@@ -264,7 +264,7 @@ impl Catalog {
                 .unwrap_or_else(|| json!({"id": key, "title": tr(&self.locale(), "Mix")}));
             let rows = track_context(self.rows(&Value::Array(self.all_cached("mix", &key, &format!("mixes/{key}/items"))?), Some("track")), &format!("mix:{key}"));
             let total = rows.len();
-            return Ok(json!({"playlist": card(&info, Some("mix"), ""), "tracks": rows, "total": total}));
+            return Ok(json!({"playlist": header_card(&info, Some("mix"), ""), "tracks": rows, "total": total}));
         }
         if kind != "playlist" {
             return Err(Failure::invalid("Invalid playlist reference."));
@@ -286,7 +286,7 @@ impl Catalog {
             rows.push(item);
         }
         let total = rows.len();
-        Ok(json!({"playlist": card(&raw, Some("playlist"), &self.client.user()), "tracks": rows, "total": total}))
+        Ok(json!({"playlist": header_card(&raw, Some("playlist"), &self.client.user()), "tracks": rows, "total": total}))
     }
 
     pub fn optional(&self, path: &str, params: &Value) -> Result<Value> {
@@ -421,7 +421,7 @@ impl Catalog {
             return Ok(json!({"title": tr(&self.locale(), &title_case(group)), "items": rows, "next": next}));
         }
         let raw = self.get(&format!("artists/{key}"), &json!({}))?;
-        let mut header = card(&raw, Some("artist"), "");
+        let mut header = header_card(&raw, Some("artist"), "");
         let bio = self.optional(&format!("artists/{key}/bio"), &json!({}))?;
         header["description"] = json!(description(&text(at(&bio, "text"))));
         header["description_source"] = json!(text(at(&bio, "source")));
@@ -792,6 +792,22 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn headers_use_header_images() {
+        let album = json!({"id": 4, "title": "Record", "cover": "ab-cd"});
+        assert!(header_card(&album, Some("album"), "")["image"].as_str().unwrap().ends_with("/ab/cd/1280x1280.jpg"));
+        assert!(card(&album, Some("album"), "")["image"].as_str().unwrap().ends_with("/ab/cd/640x640.jpg"));
+        let artist = json!({"id": 3, "name": "Artist", "picture": "aa-bb"});
+        assert!(header_card(&artist, Some("artist"), "")["image"].as_str().unwrap().ends_with("/aa/bb/750x750.jpg"));
+        let playlist = json!({"uuid": "u-1", "title": "List", "squareImage": "sq-1", "image": "re-1"});
+        assert!(header_card(&playlist, Some("playlist"), "")["image"].as_str().unwrap().ends_with("/sq/1/1080x1080.jpg"));
+        let mix = json!({"id": "m1", "title": "Mix", "images": {
+            "MEDIUM": {"width": 640, "url": "https://resources.tidal.com/images/m/640x640.jpg"},
+            "LARGE": {"width": 1500, "url": "https://resources.tidal.com/images/m/1500x1500.jpg"}}});
+        assert!(header_card(&mix, Some("mix"), "")["image"].as_str().unwrap().ends_with("/1500x1500.jpg"));
+        assert!(card(&mix, Some("mix"), "")["image"].as_str().unwrap().ends_with("/640x640.jpg"));
+    }
 
     #[test]
     fn the_snapshot_matches_the_identity_hash_of_earlier_versions() {

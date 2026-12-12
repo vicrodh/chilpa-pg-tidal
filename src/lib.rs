@@ -10,6 +10,7 @@ pub mod favorites;
 pub mod flac;
 pub mod folders;
 pub mod i18n;
+pub mod images;
 pub mod items;
 pub mod json;
 pub mod links;
