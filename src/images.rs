@@ -1,6 +1,6 @@
 //! Image URLs for Tidal entities, sized for where they are shown.
 
-use crate::json::{at, first, int_at, truthy};
+use crate::json::{at, first, int_at};
 use serde_json::Value;
 
 const HOST_PREFIX: &str = "https://resources.tidal.com/";
@@ -21,41 +21,40 @@ pub fn trusted(url: &str) -> bool {
 }
 
 pub fn image_url(value: &Value, kind: &str, usage: ImageUse) -> String {
+    image_candidates(value, kind, usage).unwrap_or_default()
+}
+
+/// The first candidate that yields a usable URL; an unusable one falls through to the next.
+fn image_candidates(value: &Value, kind: &str, usage: ImageUse) -> Option<String> {
     let pick = |card: &'static str, header: &'static str| if usage == ImageUse::Card { card } else { header };
     match kind {
-        "artist" => sized(first(value, &["picture"]), "750x750"),
-        "album" => sized(first(value, &["cover"]), pick("640x640", "1280x1280")),
-        "track" => {
-            let own = first(value, &["cover"]);
-            if truthy(own) { sized(own, pick("640x640", "1280x1280")) } else { image_url(at(value, "album"), "album", usage) }
-        }
-        _ => playlist_image(value, usage),
+        "artist" => candidate(at(value, "picture"), "750x750", usage),
+        "album" => candidate(at(value, "cover"), pick("640x640", "1280x1280"), usage),
+        "track" => candidate(at(value, "cover"), pick("640x640", "1280x1280"), usage)
+            .or_else(|| image_candidates(at(value, "album"), "album", usage)),
+        _ => candidate(at(value, "squareImage"), pick("640x640", "1080x1080"), usage)
+            .or_else(|| candidate(at(value, "image"), pick("750x500", "1080x720"), usage))
+            .or_else(|| listed_image(first(value, &["images", "mixImages"]), usage))
+            .or_else(|| image_candidates(value, "album", usage))
+            .or_else(|| image_candidates(value, "artist", usage)),
     }
 }
 
-/// Playlists and mixes: a square image first, then a rectangular one, then the sized list a mix carries.
-fn playlist_image(value: &Value, usage: ImageUse) -> String {
-    let square = at(value, "squareImage");
-    if truthy(square) {
-        return sized(square, if usage == ImageUse::Card { "640x640" } else { "1080x1080" });
+/// A field is either a key or URL, or an object or list of `{width, url}` entries.
+fn candidate(field: &Value, size: &str, usage: ImageUse) -> Option<String> {
+    match field {
+        Value::Object(_) | Value::Array(_) => listed_image(field, usage),
+        _ => sized(field, size),
     }
-    let rectangle = at(value, "image");
-    if truthy(rectangle) {
-        return sized(rectangle, if usage == ImageUse::Card { "750x500" } else { "1080x720" });
-    }
-    let listed = listed_image(first(value, &["images", "mixImages"]), usage);
-    if !listed.is_empty() {
-        return listed;
-    }
-    sized(first(value, &["cover", "picture"]), if usage == ImageUse::Card { "640x640" } else { "1080x1080" })
 }
 
 /// One entry of a `{width, url}` list: the smallest that fits a card, the largest for a header.
-fn listed_image(images: &Value, usage: ImageUse) -> String {
+fn listed_image(images: &Value, usage: ImageUse) -> Option<String> {
     let entries: Vec<&Value> = match images {
         Value::Array(items) => items.iter().collect(),
+        Value::Object(fields) if at(images, "url").is_string() => vec![images],
         Value::Object(fields) => fields.values().collect(),
-        _ => return String::new(),
+        _ => return None,
     };
     let mut found: Vec<(i64, &str)> = entries.into_iter()
         .filter_map(|entry| at(entry, "url").as_str().filter(|url| trusted(url)).map(|url| (int_at(entry, "width", 0), url)))
@@ -65,16 +64,16 @@ fn listed_image(images: &Value, usage: ImageUse) -> String {
         ImageUse::Header => found.last(),
         ImageUse::Card => found.iter().find(|(width, _)| *width >= MIX_CARD_MIN_WIDTH).or(found.last()),
     };
-    chosen.map(|(_, url)| url.to_string()).unwrap_or_default()
+    chosen.map(|(_, url)| url.to_string())
 }
 
 /// A uuid-style key becomes a sized URL; a full URL is kept only from the trusted host.
-fn sized(key: &Value, size: &str) -> String {
-    let Some(key) = key.as_str().filter(|key| !key.is_empty()) else { return String::new() };
+fn sized(key: &Value, size: &str) -> Option<String> {
+    let key = key.as_str().filter(|key| !key.is_empty())?;
     if key.starts_with("https://") || key.starts_with("http://") {
-        return if trusted(key) { key.to_string() } else { String::new() };
+        return trusted(key).then(|| key.to_string());
     }
-    format!("{IMAGE_ROOT}/{}/{size}.jpg", key.replace('-', "/"))
+    Some(format!("{IMAGE_ROOT}/{}/{size}.jpg", key.replace('-', "/")))
 }
 
 #[cfg(test)]
@@ -130,5 +129,24 @@ mod tests {
         assert_eq!(image_url(&json!({"cover": "https://example.com/x.jpg"}), "album", ImageUse::Card), "");
         assert!(!trusted("http://resources.tidal.com/x.jpg"));
         assert!(trusted("https://resources.tidal.com/images/a/b/640x640.jpg"));
+    }
+
+    #[test]
+    fn an_unusable_candidate_falls_through_to_the_next() {
+        let playlist = json!({"squareImage": "https://example.com/a.jpg", "image": "re-1"});
+        assert_eq!(image_url(&playlist, "playlist", ImageUse::Card), "https://resources.tidal.com/images/re/1/750x500.jpg");
+        let object = json!({"image": {"MEDIUM": {"url": "https://example.com/m.jpg"}},
+            "images": {"LARGE": {"width": 1500, "url": "https://resources.tidal.com/images/m/1500x1500.jpg"}}});
+        assert!(image_url(&object, "mix", ImageUse::Card).ends_with("/1500x1500.jpg"));
+        let legacy = json!({"cover": {"MEDIUM": {"url": "https://resources.tidal.com/images/l/640x640.jpg"}}});
+        assert!(image_url(&legacy, "album", ImageUse::Card).ends_with("/l/640x640.jpg"));
+        let track = json!({"cover": "https://example.com/x", "album": {"cover": "ab-cd"}});
+        assert_eq!(image_url(&track, "track", ImageUse::Card), "https://resources.tidal.com/images/ab/cd/640x640.jpg");
+    }
+
+    #[test]
+    fn a_playlist_cover_or_picture_fallback_uses_the_sizes_tidal_serves() {
+        assert_eq!(image_url(&json!({"cover": "ab-cd"}), "playlist", ImageUse::Header), "https://resources.tidal.com/images/ab/cd/1280x1280.jpg");
+        assert_eq!(image_url(&json!({"picture": "aa-bb"}), "playlist", ImageUse::Card), "https://resources.tidal.com/images/aa/bb/750x750.jpg");
     }
 }
