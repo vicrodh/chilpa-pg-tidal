@@ -86,6 +86,7 @@ impl Service {
                 let previous = self.client.user();
                 let answer = self.account.submit(params, &self.locale());
                 self.cache.clear();
+                self.catalog.forget_playlists();
                 self.favorites.clear();
                 let current = self.client.user();
                 if current.is_empty() {
@@ -103,6 +104,7 @@ impl Service {
                 self.library.forget(&previous);
                 self.account.reset();
                 self.cache.clear();
+                self.catalog.forget_playlists();
                 self.streams.clear();
                 self.reports.clear();
                 self.favorites.clear();
@@ -161,7 +163,7 @@ impl Service {
                         self.settle_favorites(&params, &result);
                     }
                 }
-                self.settle_library(&params, &result);
+                settle_library(&self.library, &params, &result);
                 return result;
             }
             _ => Err(Failure::new("Unknown plugin operation.").code(-32601)),
@@ -181,25 +183,6 @@ impl Service {
             self.favorites.changed(str_at(params, "ref"), at(params, "on") == &json!(true));
         } else {
             self.favorites.clear();
-        }
-    }
-
-    /// Brings the local copy of the collection in line with an action. An
-    /// entry taken out of the favorites leaves it at once; anything else the
-    /// action may have changed is downloaded again at the next sync step.
-    fn settle_library(&self, params: &Value, result: &Result<Value>) {
-        let action = str_at(params, "action");
-        let reference = str_at(params, "ref");
-        if action == "favorite" {
-            if result.is_ok() && at(params, "on") != &json!(true) {
-                self.library.removed(reference);
-            } else if let Some(source) = source_of(reference) {
-                self.library.changed(source);
-            }
-        } else if invalidation(action) == Invalidation::Everything
-            && (action.starts_with("playlist.") || action.starts_with("folder."))
-        {
-            self.library.changed(Source::Playlists);
         }
     }
 
@@ -225,6 +208,30 @@ impl Service {
     pub fn close(&self) {
         self.reports.close();
         self.streams.close();
+    }
+}
+
+/// Brings the local copy of the collection in line with an action that
+/// succeeded. An entry taken out of the favorites leaves it at once; anything
+/// else the action changed is downloaded again at the next sync step. An
+/// action that failed changed nothing: it neither marks a source nor ends a
+/// wait of the sync.
+fn settle_library(library: &Library, params: &Value, result: &Result<Value>) {
+    if result.is_err() {
+        return;
+    }
+    let action = str_at(params, "action");
+    let reference = str_at(params, "ref");
+    if action == "favorite" {
+        if at(params, "on") != &json!(true) {
+            library.removed(reference);
+        } else if let Some(source) = source_of(reference) {
+            library.changed(source);
+        }
+    } else if invalidation(action) == Invalidation::Everything
+        && (action.starts_with("playlist.") || action.starts_with("folder."))
+    {
+        library.changed(Source::Playlists);
     }
 }
 
@@ -308,5 +315,34 @@ mod capability_tests {
         assert_eq!(new["source_navigation"], Library::navigation("en"));
         assert_eq!(new["navigation"], today, "the sections the tree does not replace keep their names");
         assert_eq!(new["library"], json!(["albums", "tracks", "artists", "playlists"]));
+    }
+}
+
+#[cfg(test)]
+mod library_tests {
+    use super::*;
+    use crate::library::store::Store;
+    use std::collections::BTreeSet;
+
+    const ACCOUNT: &str = r#"{"user_id":"7","access_token":"t","expires":9e12,"country":"US"}"#;
+
+    #[test]
+    fn a_failed_action_does_not_end_a_wait() {
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::write(folder.path().join("account.json"), ACCOUNT).unwrap();
+        drop(Store::open(folder.path(), "7").unwrap());
+        let library = Library::new(folder.path(), Arc::new(Client::new(folder.path())));
+        let failed: Result<Value> = Err(Failure::new("Tidal could not be reached. Try again."));
+        for on in [true, false] {
+            settle_library(&library, &json!({"action": "favorite", "ref": "album:5", "on": on}), &failed);
+        }
+        settle_library(&library, &json!({"action": "playlist.rename", "ref": "playlist:p", "title": "x"}), &failed);
+        settle_library(&library, &json!({"action": "folder.delete", "ref": "folder:x"}), &failed);
+        assert!(library.pending_changes().is_empty(), "a failed action marks nothing to download again");
+
+        let done: Result<Value> = Ok(json!({}));
+        settle_library(&library, &json!({"action": "favorite", "ref": "album:5", "on": true}), &done);
+        settle_library(&library, &json!({"action": "playlist.rename", "ref": "playlist:p", "title": "x"}), &done);
+        assert_eq!(library.pending_changes(), BTreeSet::from([Source::Albums, Source::Playlists]));
     }
 }

@@ -15,14 +15,15 @@ pub enum ImageUse {
     Header,
 }
 
-/// An https URL on `tidal.com` or one of its subdomains, the domain the manifest approves.
+/// An https URL on `tidal.com` or one of its subdomains, the domain the
+/// manifest approves: read as a browser reads it, without a user name, a
+/// password or a port other than https's own.
 pub fn trusted(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("https://") else { return false };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.contains('@') {
+    let Ok(parsed) = url::Url::parse(url) else { return false };
+    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() || parsed.port().is_some() {
         return false;
     }
-    let host = authority.split(':').next().unwrap_or("").to_ascii_lowercase();
+    let host = parsed.host_str().unwrap_or("");
     host == TRUSTED_DOMAIN || host.ends_with(&format!(".{TRUSTED_DOMAIN}"))
 }
 
@@ -164,6 +165,18 @@ mod tests {
         assert!(trusted("https://Images.Tidal.com:443/x"));
         for url in ["http://images.tidal.com/x", "https://evil.com/x", "https://tidal.com.evil.com/x",
             "https://images.tidal.com@evil.com/x", "https://eviltidal.com/x", "https://evil.com/?https://tidal.com/"] {
+            assert!(!trusted(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn trust_reads_the_url_as_a_browser_does() {
+        assert!(trusted("https://resources.tidal.com/images/a/b/640x640.jpg"));
+        assert!(trusted("https://tidal.com/x"));
+        // A backslash ends the host, so this is evil.com.
+        for url in ["https://evil.com\\.tidal.com/x", "https://user@x.tidal.com/", "https://user:pass@x.tidal.com/",
+            "https://:pass@x.tidal.com/", "http://resources.tidal.com/", "https://resources.tidal.com:8443/x",
+            "https://resources.tidal.com./x", "not a url", ""] {
             assert!(!trusted(url), "{url}");
         }
     }

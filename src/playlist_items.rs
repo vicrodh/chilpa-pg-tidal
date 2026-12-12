@@ -1,11 +1,12 @@
 //! A playlist's tracks, kept while the playlist has not changed. Like the
 //! slidal client, the store goes by the playlist's last update, with no time
 //! limit, and holds at most four playlists and ten thousand rows in all; the
-//! least recently used playlist leaves first.
+//! least recently used playlist leaves first. The rows are shared, never
+//! copied: a read gets the kept rows themselves.
 
 use crate::state::Result;
 use serde_json::Value;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 /// Playlists the store holds at once.
 const MAX_PLAYLISTS: usize = 4;
@@ -16,7 +17,14 @@ const MAX_ROWS: usize = 10_000;
 struct Entry {
     key: String,
     updated: String,
-    rows: Vec<Value>,
+    rows: Arc<Vec<Value>>,
+}
+
+/// What a read gives: the tracks, and whether this read is the one that put
+/// them in the store.
+pub struct Read {
+    pub rows: Arc<Vec<Value>>,
+    pub kept: bool,
 }
 
 #[derive(Default)]
@@ -54,34 +62,35 @@ impl PlaylistItems {
     /// Two threads that miss the same playlist both fetch it, and the later
     /// answer is the one kept, even an older version: the next read with the
     /// newer version then fetches again.
-    pub fn get(&self, key: &str, updated: &str, fetch: impl FnOnce() -> Result<Vec<Value>>) -> Result<Vec<Value>> {
+    pub fn get(&self, key: &str, updated: &str, fetch: impl FnOnce() -> Result<Vec<Value>>) -> Result<Read> {
         if updated.is_empty() {
-            return fetch();
+            return Ok(Read { rows: Arc::new(fetch()?), kept: false });
         }
         let forgotten = {
             let mut store = self.lock();
             if let Some(position) = store.entries.iter().position(|entry| entry.key == key && entry.updated == updated) {
                 let entry = store.entries.remove(position);
-                let rows = entry.rows.clone();
+                let rows = Arc::clone(&entry.rows);
                 store.entries.push(entry);
-                return Ok(rows);
+                return Ok(Read { rows, kept: false });
             }
             store.forgotten
         };
-        let rows = fetch()?;
+        let rows = Arc::new(fetch()?);
         let mut store = self.lock();
         if store.forgotten != forgotten {
-            return Ok(rows);
+            return Ok(Read { rows, kept: false });
         }
         store.entries.retain(|entry| entry.key != key);
         // A playlist too long to keep is fetched each time and leaves the others in place.
-        if rows.len() <= MAX_ROWS {
-            while store.entries.len() >= MAX_PLAYLISTS || store.rows() + rows.len() > MAX_ROWS {
-                store.entries.remove(0);
-            }
-            store.entries.push(Entry { key: key.to_string(), updated: updated.to_string(), rows: rows.clone() });
+        if rows.len() > MAX_ROWS {
+            return Ok(Read { rows, kept: false });
         }
-        Ok(rows)
+        while store.entries.len() >= MAX_PLAYLISTS || store.rows() + rows.len() > MAX_ROWS {
+            store.entries.remove(0);
+        }
+        store.entries.push(Entry { key: key.to_string(), updated: updated.to_string(), rows: Arc::clone(&rows) });
+        Ok(Read { rows, kept: true })
     }
 
     /// Drops the playlist `key`, whatever its version, after an edit of the
@@ -90,6 +99,14 @@ impl PlaylistItems {
     pub fn forget(&self, key: &str) {
         let mut store = self.lock();
         store.entries.retain(|entry| entry.key != key);
+        store.forgotten += 1;
+    }
+
+    /// Drops every playlist, at a sign-out or a change of account; a fetch
+    /// under way keeps nothing.
+    pub fn clear(&self) {
+        let mut store = self.lock();
+        store.entries.clear();
         store.forgotten += 1;
     }
 }
@@ -112,7 +129,7 @@ mod tests {
             called.set(true);
             Ok(rows(count))
         }).unwrap();
-        assert_eq!(found.len(), count, "the rows of {key}");
+        assert_eq!(found.rows.len(), count, "the rows of {key}");
         called.get()
     }
 
@@ -125,9 +142,37 @@ mod tests {
                 calls.set(calls.get() + 1);
                 Ok(rows(3))
             }).unwrap();
-            assert_eq!(found, rows(3));
+            assert_eq!(*found.rows, rows(3));
         }
         assert_eq!(calls.get(), 1, "the second read answers from the store");
+    }
+
+    #[test]
+    fn a_hit_shares_the_kept_rows() {
+        let store = PlaylistItems::default();
+        let first = store.get("p", "1", || Ok(rows(3))).unwrap();
+        assert!(first.kept, "the read that fetched put the rows in the store");
+        let second = store.get("p", "1", || panic!("a hit fetches nothing")).unwrap();
+        assert!(!second.kept);
+        assert!(Arc::ptr_eq(&first.rows, &second.rows), "a hit gives the kept rows themselves, not a copy");
+        let long = store.get("long", "1", || Ok(rows(MAX_ROWS + 1))).unwrap();
+        assert!(!long.kept, "a playlist too long to keep is not kept");
+        assert!(!store.get("q", "", || Ok(rows(1))).unwrap().kept, "nor one without a version");
+    }
+
+    #[test]
+    fn clearing_forgets_every_playlist() {
+        let store = PlaylistItems::default();
+        assert!(fetched(&store, "p", "1", 3));
+        assert!(fetched(&store, "q", "1", 2));
+        store.clear();
+        assert!(fetched(&store, "p", "1", 3), "a sign-out drops every playlist");
+        assert!(fetched(&store, "q", "1", 2));
+        let found = store.get("r", "1", || {
+            store.clear();
+            Ok(rows(1))
+        }).unwrap();
+        assert!(!found.kept, "a fetch under way when the store is cleared keeps nothing");
     }
 
     #[test]
@@ -188,7 +233,8 @@ mod tests {
             store.forget("p");
             Ok(rows(3))
         }).unwrap();
-        assert_eq!(found.len(), 3, "the reader still gets what it fetched");
+        assert_eq!(found.rows.len(), 3, "the reader still gets what it fetched");
+        assert!(!found.kept);
         assert!(fetched(&store, "p", "1", 3), "but the store did not keep it");
         assert!(!fetched(&store, "p", "1", 3));
     }
@@ -199,7 +245,7 @@ mod tests {
         assert!(fetched(&store, "p", "", 3));
         assert!(fetched(&store, "p", "", 3), "a playlist without a version is fetched each time");
         let failed = store.get("q", "1", || Err(Failure::new("offline")));
-        assert_eq!(failed.unwrap_err().message, "offline");
+        assert_eq!(failed.err().expect("the fetch failed").message, "offline");
         assert!(fetched(&store, "q", "1", 3), "a failed fetch keeps nothing");
     }
 }

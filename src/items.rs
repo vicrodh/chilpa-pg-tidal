@@ -94,6 +94,19 @@ pub fn header_card(raw: &Value, kind: Option<&str>, user: &str) -> Value {
     build_card(raw, kind, user, ImageUse::Header)
 }
 
+/// The card of a record the host reads whole (album.get, playlist.get, a
+/// mix): the host keeps its `image` as the record's card, so that is the
+/// card's size, and the image sized for the record's header goes in
+/// `header_image`.
+pub fn record_card(raw: &Value, kind: &str, user: &str) -> Value {
+    let mut result = build_card(raw, Some(kind), user, ImageUse::Card);
+    let header = image_url(unbox(raw), kind, ImageUse::Header);
+    if !header.is_empty() {
+        result["header_image"] = json!(header);
+    }
+    result
+}
+
 fn build_card(raw: &Value, kind: Option<&str>, user: &str, usage: ImageUse) -> Value {
     let value = unbox(raw);
     let hint = text(at(raw, "type")).to_lowercase();
