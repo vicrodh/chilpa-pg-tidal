@@ -9,6 +9,8 @@ use crate::state::{Failure, Result};
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 
+const FOLDER_ACTIONS: [&str; 4] = ["folder.create", "folder.rename", "playlist.folder", "folder.delete"];
+
 pub struct Playlists {
     client: Arc<Client>,
     catalog: Arc<Catalog>,
@@ -31,8 +33,8 @@ impl Playlists {
             return Ok(json!({"read_only": true, "items": found["tracks"]}));
         }
         let _writing = self.lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if ["folder.create", "folder.rename", "playlist.folder"].contains(&action) {
-            let result = folder_action(&self.client, params)?;
+        if FOLDER_ACTIONS.contains(&action) {
+            let result = folder_action(&self.client, params, &self.catalog.locale())?;
             if action == "playlist.folder" {
                 if let Ok((_, key)) = reference(str_at(params, "ref"), Some("playlist")) {
                     self.catalog.forget_playlist(&key);
@@ -201,6 +203,13 @@ pub fn members(values: &Value, entries: &[Value]) -> Result<Vec<usize>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn playlist_actions_route_folder_delete() {
+        for action in ["folder.create", "folder.rename", "playlist.folder", "folder.delete"] {
+            assert!(FOLDER_ACTIONS.contains(&action), "{action} must go to the folder actions");
+        }
+    }
 
     #[test]
     fn members_resolve_to_sorted_unique_positions_of_the_same_snapshot() {
