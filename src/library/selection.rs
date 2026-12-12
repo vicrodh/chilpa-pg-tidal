@@ -11,7 +11,11 @@ use serde_json::{json, Value};
 const MAX_REFERENCE_BYTES: usize = 16_384;
 const MAX_TEXT_BYTES: usize = 256;
 const MAX_TEXT_WORDS: usize = 16;
-const MAX_FOLDER_OPTIONS: usize = 255;
+/// Folders a choice lists: with "All folders" and "Top level", the 256
+/// options a host control takes.
+const MAX_FOLDER_OPTIONS: usize = 254;
+/// Longest option label a host shows, in bytes.
+const MAX_LABEL_BYTES: usize = 256;
 
 /// A part of the collection, with its own kinds, orders and controls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -179,6 +183,21 @@ fn choice(key: &str, label: String, options: Vec<(String, String)>) -> Value {
     json!({"key": key, "type": "choice", "label": label, "options": options})
 }
 
+/// A folder name as an option label: without control characters, at most
+/// `MAX_LABEL_BYTES`, and never empty.
+fn folder_label(name: &str, locale: &str) -> String {
+    let shown: String = name.chars().filter(|ch| !ch.is_control()).collect();
+    let shown = shown.trim();
+    if shown.is_empty() {
+        return tr(locale, "Untitled folder");
+    }
+    let mut end = shown.len().min(MAX_LABEL_BYTES);
+    while !shown.is_char_boundary(end) {
+        end -= 1;
+    }
+    shown[..end].to_string()
+}
+
 /// The filter controls of a view. `folders` are `(value, name)` pairs.
 pub fn filter_controls(view: View, locale: &str, folders: &[(String, String)]) -> Vec<Value> {
     let mut controls = vec![json!({"key": "text", "type": "search", "label": tr(locale, "Search")})];
@@ -196,7 +215,9 @@ pub fn filter_controls(view: View, locale: &str, folders: &[(String, String)]) -
                 ("other".into(), tr(locale, "Other listeners")),
             ]));
             let mut options = vec![("all".to_string(), tr(locale, "All folders")), ("root".into(), tr(locale, "Top level"))];
-            options.extend(folders.iter().take(MAX_FOLDER_OPTIONS).cloned());
+            options.extend(
+                folders.iter().take(MAX_FOLDER_OPTIONS).map(|(value, name)| (value.clone(), folder_label(name, locale))),
+            );
             controls.push(choice("folder", tr(locale, "Folder"), options));
         }
         View::Mixes => controls.push(choice("mix_kind", tr(locale, "Type"), vec![
@@ -449,7 +470,28 @@ mod tests {
         assert_eq!(options[2]["label"], "Rock");
         let many: Vec<(String, String)> = (0..300).map(|i| (format!("folder:{i}"), format!("F{i}"))).collect();
         let controls = filter_controls(View::Playlists, "en", &many);
-        assert_eq!(controls[2]["options"].as_array().unwrap().len(), 2 + 255);
+        assert_eq!(controls[2]["options"].as_array().unwrap().len(), 2 + 254);
+    }
+
+    #[test]
+    fn folder_options_stay_within_the_host_limits() {
+        let mut folders: Vec<(String, String)> = (0..300).map(|i| (format!("folder:{i}"), format!("F{i}"))).collect();
+        folders[0].1 = " \t ".into();
+        folders[1].1 = "\u{20ac}".repeat(134);
+        folders[2].1 = "Rock\nPop".into();
+        let controls = filter_controls(View::Playlists, "en", &folders);
+        let options = controls[2]["options"].as_array().unwrap();
+        assert!(options.len() <= 256, "{} options", options.len());
+        for option in options {
+            let label = option["label"].as_str().unwrap();
+            assert!(!label.is_empty(), "{option}");
+            assert!(label.len() <= 256, "{} bytes", label.len());
+            assert!(!label.chars().any(char::is_control), "{label:?}");
+        }
+        assert_eq!(options[2]["label"], "Untitled folder");
+        assert_eq!(options[2]["value"], "folder:0");
+        assert_eq!(options[3]["label"], "\u{20ac}".repeat(85), "a long name is cut at a character boundary");
+        assert_eq!(options[4]["label"], "RockPop");
     }
 
     #[test]

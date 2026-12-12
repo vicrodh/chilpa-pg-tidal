@@ -27,6 +27,8 @@ const STALE_CODE: i64 = -32010;
 const MIN_REFRESH_MS: u64 = 250;
 /// What `Client::send` fails with when no answer came back.
 const UNREACHED: &str = "Tidal could not be reached. Try again.";
+/// Seconds before a failed token check of an account is tried again.
+const TOKEN_RETRY_SECONDS: i64 = 10;
 
 /// The views in the order the sidebar lists them, with their icons.
 const VIEWS: [(View, &str); 6] = [
@@ -48,6 +50,38 @@ struct AccountCopy {
     dirty: Mutex<BTreeSet<Source>>,
     /// The last step's report, for answers given while another step runs.
     last: Mutex<StepReport>,
+    /// After a failed token check, no check before this time, in seconds.
+    token_retry_at: Mutex<Option<i64>>,
+}
+
+impl AccountCopy {
+    fn new(store: Store, remote: Arc<dyn Remote>) -> AccountCopy {
+        AccountCopy {
+            store,
+            remote,
+            progress: Mutex::new(Progress::default()),
+            dirty: Mutex::new(BTreeSet::new()),
+            last: Mutex::new(StepReport::default()),
+            token_retry_at: Mutex::new(None),
+        }
+    }
+
+    /// While a failed token check waits, its report with the time left.
+    fn token_wait(&self, now: i64) -> Option<StepReport> {
+        let due = (*lock(&self.token_retry_at)).filter(|due| *due > now)?;
+        let mut report = lock(&self.last).clone();
+        report.retry_after_ms = Some((due - now) as u64 * 1000);
+        Some(report)
+    }
+
+    /// Records a failed token check; the token is not checked again for
+    /// `TOKEN_RETRY_SECONDS`.
+    fn token_failed(&self, failure: &Failure, now: i64) -> StepReport {
+        *lock(&self.token_retry_at) = Some(now + TOKEN_RETRY_SECONDS);
+        let report = token_report(failure, lock(&self.last).loaded);
+        *lock(&self.last) = report.clone();
+        report
+    }
 }
 
 pub struct Library {
@@ -62,9 +96,26 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Whether no answer came back: a send that failed or timed out.
+/// Whether no answer came back: a send that failed or timed out. Task 6's
+/// failure classifier in sync.rs replaces this once its next round lands.
 fn unreached(failure: &Failure) -> bool {
     failure.status.is_none() && (failure.outcome == Some("timeout") || failure.message == UNREACHED)
+}
+
+/// How a failed token check is told. The host drops a page's rows when it
+/// carries an error, so a failure that says nothing about the account (no
+/// answer, a limited or failing Tidal) serves the copy without one; a missing
+/// or refused sign-in says why.
+fn token_report(failure: &Failure, loaded: u64) -> StepReport {
+    let offline = unreached(failure);
+    let transient = failure.status.is_some_and(|status| status == 429 || status >= 500);
+    StepReport {
+        updating: false,
+        loaded,
+        retry_after_ms: Some(TOKEN_RETRY_SECONDS as u64 * 1000),
+        error: (!offline && !transient).then(|| failure.message.clone()),
+        offline,
+    }
 }
 
 /// The answer to a cursor of a copy that was replaced: the same selection
@@ -119,8 +170,9 @@ impl Library {
             return Err(Failure::new("Sign in to Tidal first.").code(-32001).outcome("no token"));
         }
         let copy = self.copy(&user)?;
-        let force = params["refresh"] == true && selection.cursor.is_none();
-        let report = self.step(&copy, &user, force);
+        let continuation = selection.cursor.is_some();
+        let force = params["refresh"] == true && !continuation;
+        let report = self.step(&copy, &user, force, continuation);
         let view = selection.view;
         let page = match copy.store.query(view, &selection.filters, selection.order, selection.cursor.as_deref(), limit) {
             Ok(page) => page,
@@ -223,13 +275,7 @@ impl Library {
             Some(remote) => remote.clone(),
             None => Arc::new(TidalRemote::new(self.client.clone(), user)) as Arc<dyn Remote>,
         };
-        let found = Arc::new(AccountCopy {
-            store,
-            remote,
-            progress: Mutex::new(Progress::default()),
-            dirty: Mutex::new(BTreeSet::new()),
-            last: Mutex::new(StepReport::default()),
-        });
+        let found = Arc::new(AccountCopy::new(store, remote));
         copies.insert(user.to_string(), found.clone());
         Ok(found)
     }
@@ -242,16 +288,26 @@ impl Library {
             return None;
         }
         let open = lock(&self.copies).contains_key(&user);
+        // TODO: take the copy's path from store.rs (copy_path, store.rs:191-193) instead of rebuilding it.
         if !open && !self.data.join("library").join(format!("{user}.sqlite")).is_file() {
             return None;
         }
         self.copy(&user).ok()
     }
 
-    /// One sync step, when no other request is running one. The token is
-    /// checked first, refreshing it if it is about to expire; when that fails
-    /// the copy is served as it is, with the failure.
-    fn step(&self, copy: &AccountCopy, user: &str, force: bool) -> StepReport {
+    /// One sync step, when no other request is running one. A continuation
+    /// page (one with a cursor) starts no round: it only lets one already
+    /// under way go on, as pg-qbz does. The token is checked first,
+    /// refreshing it if it is about to expire; when that fails the copy is
+    /// served as it is, and the token is not checked again for
+    /// `TOKEN_RETRY_SECONDS`.
+    fn step(&self, copy: &AccountCopy, user: &str, force: bool, continuation: bool) -> StepReport {
+        if continuation {
+            let last = lock(&copy.last).clone();
+            if !last.updating {
+                return last;
+            }
+        }
         let mut progress = match copy.progress.try_lock() {
             Ok(progress) => progress,
             Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
@@ -261,20 +317,19 @@ impl Library {
                 return report;
             }
         };
+        let now = crate::client::now() as i64;
+        if let Some(report) = copy.token_wait(now) {
+            return report;
+        }
         let dirty = std::mem::take(&mut *lock(&copy.dirty));
         for source in dirty {
             progress.dirty(source);
         }
-        let report = match self.client.token() {
-            Ok(_) => advance(&*copy.remote, &copy.store, &mut progress, user, crate::client::now() as i64, force),
-            Err(failure) => StepReport {
-                updating: false,
-                loaded: lock(&copy.last).loaded,
-                retry_after_ms: None,
-                offline: unreached(&failure),
-                error: Some(failure.message),
-            },
-        };
+        if let Err(failure) = self.client.token() {
+            return copy.token_failed(&failure, now);
+        }
+        *lock(&copy.token_retry_at) = None;
+        let report = advance(&*copy.remote, &copy.store, &mut progress, user, now, force);
         *lock(&copy.last) = report.clone();
         report
     }
@@ -290,6 +345,7 @@ mod tests {
     use tempfile::TempDir;
 
     const ADDED: &str = "2026-11-18T13:08:16.380+0000";
+    const NOW: i64 = 1_800_000_000;
     const ACCOUNT: &str = r#"{"user_id":"7","access_token":"t","expires":9e12,"country":"US"}"#;
 
     /// A Tidal collection in memory; offline, every read fails unanswered.
@@ -301,13 +357,16 @@ mod tests {
         playlists: Vec<Value>,
         mixes: Vec<Value>,
         offline: bool,
+        /// Every read asked, answered or not.
+        calls: usize,
     }
 
     struct FakeRemote(Mutex<Fake>);
 
     impl FakeRemote {
         fn answer(&self) -> Result<MutexGuard<'_, Fake>> {
-            let fake = self.0.lock().unwrap();
+            let mut fake = self.0.lock().unwrap();
+            fake.calls += 1;
             if fake.offline {
                 return Err(Failure::new(UNREACHED));
             }
@@ -316,6 +375,10 @@ mod tests {
 
         fn set_offline(&self) {
             self.0.lock().unwrap().offline = true;
+        }
+
+        fn calls(&self) -> usize {
+            self.0.lock().unwrap().calls
         }
     }
 
@@ -400,7 +463,7 @@ mod tests {
             tracks: (1..=4).map(track).collect(),
             playlists: (1..=3).map(playlist).collect(),
             mixes: (1..=2).map(mix).collect(),
-            offline: false,
+            ..Fake::default()
         }
     }
 
@@ -533,6 +596,7 @@ mod tests {
         let failure = setup.library.page(&json!({"ref": next, "limit": 2}), "en").err().expect("the cursor is stale");
         assert_eq!(failure.code, -32010);
         let data = failure.data.expect("the failure says where to restart");
+        assert_eq!(data["stale_cursor"], true, "the host restarts only a failure marked stale");
         assert_eq!(data["restart_ref"], Selection::link(View::Albums));
         let restarted = page(&setup.library, json!({"ref": data["restart_ref"], "limit": 2}));
         assert_eq!(restarted["items"].as_array().unwrap().len(), 2);
@@ -582,7 +646,98 @@ mod tests {
         let answer = page(&setup.library, json!({"ref": "library:albums"}));
         assert!(!refs(&answer).is_empty(), "the copy is served: {answer}");
         assert_eq!(answer["offline"], true, "{answer}");
+        assert!(answer["error"].is_null(), "an error would make the host drop the rows: {answer}");
         assert_eq!(answer["loading"], false);
+    }
+
+    #[test]
+    fn a_failed_token_check_is_told_by_its_cause() {
+        let no_answer = token_report(&Failure::new(UNREACHED), 3);
+        assert!(no_answer.offline && no_answer.error.is_none(), "{no_answer:?}");
+        assert_eq!(no_answer.loaded, 3);
+        assert_eq!(no_answer.retry_after_ms, Some(10_000));
+        let timed_out = token_report(&Failure::new("Any text").outcome("timeout"), 0);
+        assert!(timed_out.offline && timed_out.error.is_none(), "{timed_out:?}");
+        let signed_out = Failure::new("Sign in to Tidal first.").code(-32001).outcome("no token");
+        let signed_out = token_report(&signed_out, 0);
+        assert_eq!(signed_out.error.as_deref(), Some("Sign in to Tidal first."));
+        assert!(!signed_out.offline);
+        let mut refused = Failure::new("Sign in to Tidal again.").code(-32001);
+        refused.status = Some(401);
+        let refused = token_report(&refused, 0);
+        assert_eq!(refused.error.as_deref(), Some("Sign in to Tidal again."));
+        assert!(!refused.offline);
+        let mut failing = Failure::new("Tidal could not complete the request.");
+        failing.status = Some(503);
+        let failing = token_report(&failing, 0);
+        assert!(failing.error.is_none() && !failing.offline, "{failing:?}");
+        for report in [no_answer, timed_out, signed_out, refused, failing] {
+            assert!(!report.updating);
+        }
+    }
+
+    #[test]
+    fn a_failed_token_check_waits_ten_seconds() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::open(folder.path(), "7").unwrap();
+        let copy = AccountCopy::new(store, Arc::new(FakeRemote(Mutex::new(Fake::default()))));
+        assert!(copy.token_wait(NOW).is_none(), "nothing waits before a failure");
+        let failed = copy.token_failed(&Failure::new(UNREACHED), NOW);
+        assert!(failed.offline && failed.error.is_none());
+        let waiting = copy.token_wait(NOW + 4).expect("the check waits");
+        assert_eq!(waiting.retry_after_ms, Some(6000));
+        assert!(waiting.offline && waiting.error.is_none());
+        assert!(copy.token_wait(NOW + 10).is_none(), "after ten seconds the token is checked again");
+    }
+
+    #[test]
+    fn a_signed_out_token_serves_the_copy_with_its_error_and_waits() {
+        let setup = setup(collection());
+        publish(&setup.library);
+        let calls = setup.remote.calls();
+        setup.client.session().account = json!({"user_id": "7", "country": "US"});
+        let answer = page(&setup.library, json!({"ref": "library:albums"}));
+        assert_eq!(answer["error"], "Sign in to Tidal first.", "{answer}");
+        assert_eq!(answer["offline"], false);
+        assert_eq!(answer["updating"], false);
+        assert_eq!(answer["retry_after_ms"], 10_000);
+        assert!(!refs(&answer).is_empty(), "the copy is still read");
+        setup.client.session().account = serde_json::from_str(ACCOUNT).unwrap();
+        let waiting = page(&setup.library, json!({"ref": "library:albums"}));
+        assert_eq!(waiting["error"], "Sign in to Tidal first.", "the failed check waits ten seconds: {waiting}");
+        assert!(waiting["retry_after_ms"].as_u64().unwrap() <= 10_000);
+        assert_eq!(setup.remote.calls(), calls, "no sync step runs while the token check waits");
+    }
+
+    #[test]
+    fn a_cursor_page_starts_no_round() {
+        let setup = setup(collection());
+        publish(&setup.library);
+        let first = page(&setup.library, json!({"ref": "library:albums", "limit": 2}));
+        let next = first["next"].as_str().unwrap().to_string();
+        let copy = setup.library.copy("7").unwrap();
+        copy.store.touch(crate::client::now() as i64 - 1000).unwrap();
+        let calls = setup.remote.calls();
+        let second = page(&setup.library, json!({"ref": next, "limit": 2}));
+        assert_eq!(second["items"].as_array().unwrap().len(), 2);
+        assert_eq!(setup.remote.calls(), calls, "a due check waits for a first page");
+        page(&setup.library, json!({"ref": "library:albums", "limit": 2}));
+        assert!(setup.remote.calls() > calls, "a first page checks the copy");
+    }
+
+    #[test]
+    fn a_step_under_way_elsewhere_is_not_waited_for() {
+        let setup = setup(collection());
+        publish(&setup.library);
+        let copy = setup.library.copy("7").unwrap();
+        copy.store.touch(crate::client::now() as i64 - 1000).unwrap();
+        let calls = setup.remote.calls();
+        let _held = copy.progress.lock().unwrap();
+        let answer = page(&setup.library, json!({"ref": "library:albums"}));
+        assert!(!refs(&answer).is_empty(), "the copy is served as it is: {answer}");
+        assert_eq!(answer["updating"], true);
+        assert!(answer["refresh_after_ms"].as_u64().unwrap() >= 250);
+        assert_eq!(setup.remote.calls(), calls, "no step runs while another one holds the account");
     }
 
     #[test]
