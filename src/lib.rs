@@ -13,6 +13,7 @@ pub mod i18n;
 pub mod images;
 pub mod items;
 pub mod json;
+pub mod library;
 pub mod links;
 pub mod lyrics;
 pub mod playlists;
