@@ -15,6 +15,8 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 pub const STALE_CURSOR: &str = "The library cursor is stale; reload the first page.";
+/// What opening a copy fails with when there is no account to name it after.
+pub const NO_ACCOUNT: &str = "The library copy needs a signed-in account.";
 /// What a write to a generation fails with once it is no longer being built:
 /// another `begin`, a publish or a restart dropped it.
 pub const INTERRUPTED: &str = "The library update was interrupted; it starts again.";
@@ -45,6 +47,8 @@ const SCHEMA: &str = "
         PRIMARY KEY(generation, kind, reference)) WITHOUT ROWID;
     CREATE INDEX IF NOT EXISTS rows_added ON rows(generation, kind, added, reference);
     CREATE INDEX IF NOT EXISTS rows_title ON rows(generation, kind, title, reference);
+    CREATE INDEX IF NOT EXISTS rows_all ON rows(generation, added, kind, reference);
+    CREATE INDEX IF NOT EXISTS rows_all_title ON rows(generation, title, kind, reference);
     CREATE TABLE IF NOT EXISTS folders (
         generation INTEGER NOT NULL, reference TEXT NOT NULL, name TEXT NOT NULL, parent TEXT NOT NULL,
         PRIMARY KEY(generation, reference)) WITHOUT ROWID;
@@ -397,7 +401,7 @@ impl Store {
     /// half built is marked failed.
     pub fn open(data: &Path, user: &str) -> Result<Store> {
         if !valid_user(user) {
-            return Err(Failure::new("The library copy needs a signed-in account."));
+            return Err(Failure::new(NO_ACCOUNT));
         }
         let path = copy_path(data, user);
         let folder = path.parent().unwrap_or(data);
@@ -417,13 +421,24 @@ impl Store {
         &self.user
     }
 
+    /// Lets go of the copy's file before it is deleted: the connection's
+    /// journal files (WAL and shared memory) are removed by name when it
+    /// closes, so it must close before a new copy takes those names. Every
+    /// later call on this `Store` fails.
+    pub fn close(&self) {
+        match Connection::open_in_memory() {
+            Ok(memory) => drop(std::mem::replace(&mut *self.lock(), memory)),
+            Err(error) => eprintln!("The library copy could not be closed: {error}"),
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, Connection> {
         self.connection.lock().unwrap_or_else(|poison| poison.into_inner())
     }
 
     /// Makes the next call of `operation` ("status", "marks", "touch",
-    /// "begin", "copy_source", "ingest", "put_folders" or "publish") fail
-    /// with `failure`. Each call takes one.
+    /// "begin", "copy_source", "ingest", "put_folders", "publish" or "query")
+    /// fail with `failure`. Each call takes one.
     #[cfg(test)]
     pub(crate) fn fail_next(&self, operation: &'static str, failure: Failure) {
         self.faults.lock().unwrap_or_else(|poison| poison.into_inner()).push((operation, failure));
@@ -714,6 +729,14 @@ impl Store {
         self.lock().query_row("SELECT MIN(checked_at) FROM marks", [], |row| row.get(0)).map_err(fault)
     }
 
+    /// When `source` was last downloaded, in seconds. `None` without its mark.
+    pub fn downloaded_at_of(&self, source: Source) -> Result<Option<i64>> {
+        self.lock()
+            .query_row("SELECT checked_at FROM marks WHERE source = ?1", [source.id()], |row| row.get(0))
+            .optional()
+            .map_err(fault)
+    }
+
     pub fn set_mark(&self, source: Source, total: i64, newest: &str) -> Result<()> {
         self.lock()
             .execute(
@@ -784,6 +807,7 @@ impl Store {
         if !orders(view).contains(&order) {
             return Err(Failure::invalid("Invalid library order."));
         }
+        self.injected("query")?;
         let filters = effective(view, filters);
         let signature = signature(view, &filters, order);
         let sort = sort(order);
@@ -1005,6 +1029,25 @@ mod tests {
         let everything = read_all(&store, View::All, &Filters::default(), Order::Added, 100);
         assert_eq!(everything[..3], ["track:0008", "track:0005", "track:0002"]);
         assert_eq!(everything.len(), 45, "All lists every source, mixes included");
+    }
+
+    #[test]
+    fn the_all_view_reads_its_orders_from_an_index() {
+        let (_folder, store) = open();
+        let rows: Vec<Row> = Source::ALL.into_iter().flat_map(|source| (1..=3).map(move |n| sample(source, n))).collect();
+        let generation = publish(&store, &rows);
+        let connection = store.lock();
+        for (order, index) in [(Order::Added, "rows_all"), (Order::AddedReverse, "rows_all"), (Order::Title, "rows_all_title"),
+                               (Order::TitleReverse, "rows_all_title")] {
+            assert!(orders(View::All).contains(&order));
+            let query = statement(View::All, &Filters::default(), &sort(order), generation, None, 10);
+            let mut prepared = connection.prepare(&format!("EXPLAIN QUERY PLAN {}", query.sql)).unwrap();
+            let plan: Vec<String> = prepared.query_map(params_from_iter(query.arguments), |row| row.get::<_, String>(3))
+                .unwrap().map(|line| line.unwrap()).collect();
+            let plan = plan.join("\n");
+            assert!(plan.split_whitespace().any(|word| word == index), "{}: {plan}", order.value());
+            assert!(!plan.contains("TEMP B-TREE"), "{} sorts without a temporary tree: {plan}", order.value());
+        }
     }
 
     #[test]

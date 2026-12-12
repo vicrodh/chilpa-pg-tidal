@@ -251,7 +251,11 @@ fn playlist(entry: &Value, user: &str, folder: &str) -> Option<Row> {
     if ident(data).is_empty() {
         return None;
     }
-    let item = card(data, Some("playlist"), user);
+    let mut item = card(data, Some("playlist"), user);
+    let belongs = owner(data, user);
+    // A playlist of the collection that is not the account's own is one it
+    // follows: Tidal's heart for a playlist.
+    item["favorite"] = json!(belongs != "me");
     let keys = SortKeys {
         added: first_date(&[at(entry, "addedAt"), at(data, "created")]),
         title: key_of(&item["title"]),
@@ -263,7 +267,7 @@ fn playlist(entry: &Value, user: &str, folder: &str) -> Option<Row> {
         created: millis(at(data, "created")),
     };
     let artist = text(&item["artist"]);
-    finish(Source::Playlists, item, keys, owner(data, user), folder, "", &artist)
+    finish(Source::Playlists, item, keys, belongs, folder, "", &artist)
 }
 
 /// Who a playlist belongs to: the account, Tidal, or another listener.
@@ -401,15 +405,19 @@ mod tests {
         assert_eq!((own.owner, own.folder.as_str()), ("me", "folder:f1"));
         assert_eq!(own.card["added_at"], 1_790_845_200);
         assert_eq!(own.card["editable"], true);
+        assert_eq!(own.card["favorite"], false, "the account's own playlist is not one it follows");
 
         let editorial = json!({"addedAt": "2026-10-01T09:00:00Z", "lastModifiedAt": "2026-12-01T12:30:00.000+0000",
             "itemType": "PLAYLIST", "data": {"uuid": "bbb", "title": "Hits", "created": "2025-03-02T10:00:00.000+0000",
                 "creator": {"id": 0}, "type": "EDITORIAL"}});
         let editorial = row(Source::Playlists, &editorial, "7", "").unwrap();
         assert_eq!((editorial.owner, editorial.folder.as_str()), ("tidal", ""));
+        assert_eq!(editorial.card["favorite"], true, "a followed editorial playlist shows its heart");
         assert_eq!(editorial.keys.updated, 1_796_128_200_000, "without lastUpdated the entry's change date is used");
         let shared = json!({"itemType": "PLAYLIST", "data": {"uuid": "ccc", "title": "Theirs", "creator": {"id": 12}, "type": "USER"}});
-        assert_eq!(row(Source::Playlists, &shared, "7", "").unwrap().owner, "other");
+        let shared = row(Source::Playlists, &shared, "7", "").unwrap();
+        assert_eq!(shared.owner, "other");
+        assert_eq!(shared.card["favorite"], true, "a followed playlist of another listener shows its heart");
         let folder = json!({"itemType": "FOLDER", "data": {"id": "f2", "name": "Rock"}});
         assert!(row(Source::Playlists, &folder, "7", "").is_none(), "a folder is not a playlist row");
 

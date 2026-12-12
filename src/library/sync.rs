@@ -17,9 +17,10 @@
 //!   the wait. Nothing is asked during a wait.
 //! - Refused, Broken and Limit fail one source: it keeps the rows the
 //!   published copy has for it (none on a first sync) and loses its mark,
-//!   the rest of the round publishes, and the source is fetched again in the
-//!   next round, after a wait. A refresh or a change of the user's own
-//!   (`Progress::dirty`) ends any wait but a limit.
+//!   the rest of the round publishes (a round whose every changed source
+//!   failed publishes nothing and only records the check), and the source
+//!   is fetched again in the next round, after a wait. A refresh or a change
+//!   of the user's own (`Progress::dirty`) ends any wait but a limit.
 //! - Local (the copy could not be read or written) drops the round being
 //!   built, never the published copy; Moved (the generation was dropped or
 //!   another was published) checks again at once, three times in a row at most.
@@ -50,8 +51,15 @@ pub const STEP_BUDGET: Duration = Duration::from_secs(2);
 /// Each request may take this long, wherever in the step it starts.
 pub const NETWORK_TIMEOUT: Duration = Duration::from_secs(10);
 pub const MAX_REQUESTS_PER_STEP: usize = 8;
+/// Picture lookups a step may make when the user opened the page: the
+/// lookups never hold up a page the user waits for.
+pub const OPEN_PICTURE_REQUESTS: usize = 2;
 /// A copy checked this recently, in seconds, is current.
 pub const FRESH_SECONDS: i64 = 300;
+/// The playlists are walked again once their last walk is older than this,
+/// in seconds, even when their mark did not move: the mark only sees the
+/// collection, not a change inside a playlist (its title, picture or tracks).
+pub const PLAYLISTS_REWALK: i64 = 3600;
 /// A Refresh downloads every source again once the copy holds a source
 /// downloaded this long ago, in seconds.
 pub const REFETCH_SECONDS: i64 = 86_400;
@@ -201,19 +209,22 @@ fn mixes_params(cursor: Option<&str>, limit: i64) -> Value {
 
 /// The mark of the saved mixes, from their first page. The listing says no
 /// total, so the count is what came back, and the newest is a fingerprint of
-/// each mix on the page, in order: its id, when it was saved and when Tidal
-/// last updated it. A mix saved or removed among the first page, saved again,
-/// or refreshed by Tidal (with new picture links) moves the mark.
+/// each mix on the page: its id, when it was saved and when Tidal last
+/// updated it, sorted, so the order Tidal lists them in does not move it. A
+/// mix saved or removed among the first page, saved again, or refreshed by
+/// Tidal (with new picture links) moves the mark.
 fn mixes_mark(page: &Value) -> (i64, String) {
     let items = list_at(page, "items");
     if items.is_empty() {
         return (0, String::new());
     }
-    let entries: Vec<Value> = items
+    let mut entries: Vec<(String, String, String)> = items
         .iter()
         .map(unbox)
-        .map(|mix| json!([ident(mix), text(at(mix, "dateAdded")), text(at(mix, "updated"))]))
+        .map(|mix| (ident(mix), text(at(mix, "dateAdded")), text(at(mix, "updated"))))
         .collect();
+    entries.sort();
+    let entries: Vec<Value> = entries.into_iter().map(|(id, added, updated)| json!([id, added, updated])).collect();
     let fingerprint = sha256_hex(&Value::Array(entries).to_string())[..24].to_string();
     (items.len() as i64, fingerprint)
 }
@@ -476,6 +487,12 @@ struct Work {
     rows: i64,
     walk: Option<Walk>,
     cursor: Option<String>,
+    /// Every cursor the mixes listing has given so far: one given again
+    /// would list the same pages forever.
+    cursors: HashSet<String>,
+    /// The favorites page at `offset` is the one asked past an empty page
+    /// that came before the list's total.
+    probing: bool,
 }
 
 impl Work {
@@ -485,6 +502,8 @@ impl Work {
         self.rows = 0;
         self.walk = None;
         self.cursor = None;
+        self.cursors.clear();
+        self.probing = false;
     }
 }
 
@@ -746,9 +765,11 @@ fn store_fault(failure: Failure) -> Halt {
 /// since the epoch; `force` asks for a check even when the copy is current,
 /// and ends any wait but a limit, as a source marked dirty since the last
 /// step does. The caller holds `progress` under its lock for the whole call
-/// (module docs).
+/// (module docs). `pictures` caps the artist picture lookups of the step:
+/// `OPEN_PICTURE_REQUESTS` when the user opened the page,
+/// `MAX_REQUESTS_PER_STEP` while the host asks again by itself.
 pub fn advance(remote: &dyn Remote, store: &Store, progress: &mut Progress, user: &str, now: i64,
-               force: bool) -> StepReport {
+               force: bool, pictures: usize) -> StepReport {
     debug_assert_eq!(store.user(), user, "a sync step fills its own account's copy");
     if force {
         progress.again = true;
@@ -761,7 +782,8 @@ pub fn advance(remote: &dyn Remote, store: &Store, progress: &mut Progress, user
         }
     }
     progress.wait = None;
-    let mut step = Step { remote, store, user, now, started: Instant::now(), requests: 0, ready: false, wrote: false };
+    let mut step =
+        Step { remote, store, user, now, started: Instant::now(), requests: 0, ready: false, wrote: false, pictures };
     let result = step.run(progress);
     let at = step.failed_at();
     if let Err(Halt::Fault(verdict, phase)) = result {
@@ -800,6 +822,8 @@ struct Step<'a> {
     ready: bool,
     /// The step wrote to the generation being built.
     wrote: bool,
+    /// Picture lookups the step may still make.
+    pictures: usize,
 }
 
 impl Step<'_> {
@@ -905,7 +929,8 @@ impl Step<'_> {
     /// With every mark read: starts a generation for the sources whose marks
     /// moved or that are dirty, or records the check. A refresh of a copy
     /// holding a source downloaded `REFETCH_SECONDS` ago or more (or in the
-    /// future) downloads them all.
+    /// future) downloads them all. The playlists are walked again once their
+    /// last walk is more than `PLAYLISTS_REWALK` old (or in the future).
     fn start_round(&mut self, progress: &mut Progress) -> std::result::Result<(), Halt> {
         let known = self.store.marks().map_err(store_fault)?;
         let generation = progress.published.0;
@@ -917,6 +942,12 @@ impl Step<'_> {
                 .downloaded_at()
                 .map_err(store_fault)?
                 .is_some_and(|at| !(0..REFETCH_SECONDS).contains(&(self.now - at)));
+        let rewalk = generation != 0
+            && self
+                .store
+                .downloaded_at_of(Source::Playlists)
+                .map_err(store_fault)?
+                .is_some_and(|at| !(0..=PLAYLISTS_REWALK).contains(&(self.now - at)));
         let failed: BTreeSet<Source> =
             check.marks.iter().filter(|(_, mark)| mark.is_none()).map(|(source, _)| *source).collect();
         let marks: Vec<(Source, i64, String)> = check
@@ -929,6 +960,7 @@ impl Step<'_> {
             .filter(|(source, total, newest)| {
                 generation == 0
                     || full
+                    || (rewalk && *source == Source::Playlists)
                     || check.dirty.contains(source)
                     || !known.iter().any(|(stored, count, id)| stored == source && count == total && id == newest)
             })
@@ -957,6 +989,8 @@ impl Step<'_> {
             rows: 0,
             walk: None,
             cursor: None,
+            cursors: HashSet::new(),
+            probing: false,
         });
         Ok(())
     }
@@ -1030,9 +1064,7 @@ impl Step<'_> {
             Err(failure) => return self.source_failed(progress, classify(&failure, Phase::Request), Phase::Request),
         };
         progress.answered();
-        // A favorites page always says how long the list is. An empty page
-        // still ends the list before that length: Tidal counts entries it
-        // never pages, such as unavailable ones.
+        // A favorites page always says how long the list is.
         let Some(total) = page.total else {
             return self.fail_source(progress, Class::Broken, INCOMPLETE);
         };
@@ -1041,12 +1073,25 @@ impl Step<'_> {
         }
         let rows: Vec<Row> = page.items.iter().filter_map(|entry| row(source, entry, self.user, "")).collect();
         let work = progress.work.as_mut().expect(WORKING);
+        if page.items.is_empty() {
+            // An empty page before the total may be a gap Tidal leaves (it
+            // counts entries it never pages, such as unavailable ones) or
+            // the end of a list that shrank: the page after it tells, at the
+            // next step. A second empty page in a row ends the list.
+            if work.probing || work.offset >= total {
+                return Ok(true);
+            }
+            work.offset += SYNC_PAGE;
+            work.probing = true;
+            return Err(Halt::Spent);
+        }
+        work.probing = false;
         self.store.ingest(work.generation, &rows).map_err(store_fault)?;
         self.wrote = true;
         // A silent cap on the page size cannot skip entries: the offset
         // moves by what came back. A list that shrank ends at its new length.
         work.offset += page.items.len() as i64;
-        Ok(page.items.is_empty() || work.offset >= total)
+        Ok(work.offset >= total)
     }
 
     /// One page of the folder walk: its playlists become rows and its
@@ -1148,7 +1193,12 @@ impl Step<'_> {
         work.rows += page.items.len() as i64;
         // A cursor that does not move ends the listing rather than looping.
         let done = page.items.is_empty() || page.next.is_none() || page.next == cursor;
-        let over = !done && work.rows >= MAX_SOURCE_ROWS;
+        if let Some(cursor) = cursor {
+            work.cursors.insert(cursor);
+        }
+        // A cursor given before would list the same pages again, forever.
+        let repeated = !done && page.next.as_ref().is_some_and(|next| work.cursors.contains(next));
+        let over = !done && (repeated || work.rows >= MAX_SOURCE_ROWS);
         work.cursor = page.next;
         if over {
             return self.fail_source(progress, Class::Limit, TOO_LARGE);
@@ -1158,9 +1208,19 @@ impl Step<'_> {
 
     /// Publishes the generation with the marks it was built from, in one
     /// transaction: a source that failed keeps no mark, so the next check
-    /// fetches it. Nothing after the publish can fail the step.
+    /// fetches it. Nothing after the publish can fail the step. A round
+    /// whose every changed source failed would publish the same rows again:
+    /// it drops its generation and records the check instead.
     fn publish(&mut self, progress: &mut Progress) -> std::result::Result<(), Halt> {
         let work = progress.work.as_ref().expect(WORKING);
+        if work.changed.iter().all(|source| work.failed.contains(source)) {
+            // The next begin drops it as well; this only frees the space sooner.
+            let _ = self.store.discard_building();
+            self.store.touch(self.now).map_err(store_fault)?;
+            let work = progress.work.take().expect(WORKING);
+            progress.round_ended(work.failure, work.failed, self.failed_at());
+            return Ok(());
+        }
         let marks: Vec<Mark> = work
             .marks
             .iter()
@@ -1214,6 +1274,10 @@ impl Step<'_> {
             return Ok(());
         }
         for artist in artists {
+            if self.pictures == 0 {
+                return Ok(());
+            }
+            self.pictures -= 1;
             let deadline = match self.request(progress) {
                 Ok(deadline) => deadline,
                 Err(Halt::Spent) => return Ok(()),
@@ -1300,6 +1364,9 @@ mod tests {
         slow: Option<(String, Duration)>,
         /// Every token check, as the number of requests made before it.
         readies: Vec<usize>,
+        /// The cursor a mixes page gives, by the cursor it was asked with
+        /// ("" for the first page), in place of the next offset.
+        mix_cursors: HashMap<String, String>,
         /// What the next token checks fail with, in order.
         token: Vec<Failure>,
     }
@@ -1394,6 +1461,9 @@ mod tests {
             let mut page = slice(&fake.mixes, offset as i64, MIX_PAGE as i64);
             page.total = None;
             page.next = (offset + MIX_PAGE < fake.mixes.len()).then(|| (offset + MIX_PAGE).to_string());
+            if let Some(next) = fake.mix_cursors.get(cursor.unwrap_or("")) {
+                page.next = Some(next.clone());
+            }
             Ok(page)
         }
 
@@ -1533,7 +1603,7 @@ mod tests {
 
     fn step<R: Probe>(remote: &R, store: &Store, progress: &mut Progress, now: i64) -> StepReport {
         let before = remote.fake().calls().len();
-        let report = advance(remote, store, progress, USER, now, false);
+        let report = advance(remote, store, progress, USER, now, false, MAX_REQUESTS_PER_STEP);
         let made = remote.fake().calls().len() - before;
         assert!(made <= MAX_REQUESTS_PER_STEP, "a step made {made} requests");
         report
@@ -1541,7 +1611,7 @@ mod tests {
 
     /// A step of a page request with `refresh: true`.
     fn forced<R: Probe>(remote: &R, store: &Store, progress: &mut Progress, now: i64) -> StepReport {
-        advance(remote, store, progress, USER, now, true)
+        advance(remote, store, progress, USER, now, true, MAX_REQUESTS_PER_STEP)
     }
 
     /// Steps until the copy stops updating; every report, in order.
@@ -1999,7 +2069,7 @@ mod tests {
         assert_eq!(mark(&swapped).0, 3);
         assert_ne!(mark(&swapped).1, fingerprint, "one removed and one saved moves it at the same count");
         let reordered = [saved[1].clone(), saved[0].clone(), saved[2].clone()];
-        assert_ne!(mark(&reordered).1, fingerprint, "the order is part of the mark");
+        assert_eq!(mark(&reordered), (3, fingerprint.clone()), "the order Tidal lists them in is not part of the mark");
 
         let mut updated = saved.clone();
         updated[2]["updated"] = json!("2026-12-08T06:00:00.000+0000");
@@ -2578,6 +2648,8 @@ mod tests {
         let mut progress = Progress::default();
         sync(&remote, &store, &mut progress, NOW);
         remote.lock().tracks.insert(0, track(900));
+        // Another source that changed makes the round publish.
+        remote.lock().albums.insert(0, album(450));
         remote.fail("favorites:tracks:500", refused());
 
         let last = sync(&remote, &store, &mut progress, NOW + FRESH_SECONDS).pop().unwrap();
@@ -2585,7 +2657,8 @@ mod tests {
         assert_eq!(generation(&store), 2);
         assert_eq!(rows_of(&store, Source::Tracks), 900, "the tracks of the copy stay, not the 500 read this round");
         assert!(!lists(&store, View::Tracks, "track:3900"));
-        assert_eq!(store.status().unwrap().items, LIBRARY_ROWS);
+        assert_eq!(rows_of(&store, Source::Albums), 451, "the album saved since is published");
+        assert_eq!(store.status().unwrap().items, LIBRARY_ROWS + 1);
         assert!(!marked(&store, Source::Tracks));
 
         let last = sync(&remote, &store, &mut progress, NOW + FRESH_SECONDS + ERROR_RETRY_SECONDS).pop().unwrap();
@@ -2782,7 +2855,42 @@ mod tests {
         assert_eq!(rows_of(&store, Source::Tracks), 500, "what the pages listed is published");
         assert!(marked(&store, Source::Tracks), "the source ended normally");
         assert_eq!(store.status().unwrap().items, LIBRARY_ROWS - 400);
-        assert_eq!(times(&remote.calls(), "favorites:tracks:500"), 1, "the empty page is the list's end");
+        assert_eq!(times(&remote.calls(), "favorites:tracks:500"), 1, "the empty page is asked once");
+        assert_eq!(times(&remote.calls(), "favorites:tracks:1000"), 1, "the page after it is asked once, and is empty too");
+    }
+
+    #[test]
+    fn an_empty_favorites_page_before_its_total_asks_the_next_page_once() {
+        // A gap Tidal leaves in the list: the page after it goes on.
+        let (_folder, store) = open();
+        let mut fake = library();
+        fake.tracks = (0..1600).map(track).collect();
+        fake.short.push("favorites:tracks:500".to_string());
+        let remote = FakeRemote::new(fake);
+        let mut progress = Progress::default();
+        // The step that met the empty page asks nothing more.
+        let mut met = None;
+        for _ in 0..50 {
+            let report = step(&remote, &store, &mut progress, NOW);
+            if remote.calls().last().is_some_and(|call| call == "favorites:tracks:500") {
+                met = Some(report);
+                break;
+            }
+        }
+        let met = met.expect("the empty page is asked");
+        assert!(met.updating, "{met:?}");
+        let before = remote.calls().len();
+        step(&remote, &store, &mut progress, NOW);
+        assert_eq!(remote.calls().get(before).map(String::as_str), Some("favorites:tracks:1000"),
+            "the next step asks one page further");
+        let last = sync(&remote, &store, &mut progress, NOW).pop().unwrap();
+        assert!(last.error.is_none(), "{last:?}");
+        assert_eq!(rows_of(&store, Source::Tracks), 1100, "the list goes on after the gap");
+        assert!(marked(&store, Source::Tracks), "the source ended normally");
+        let calls = remote.calls();
+        for page in ["favorites:tracks:500", "favorites:tracks:1000", "favorites:tracks:1500"] {
+            assert_eq!(times(&calls, page), 1, "{page}");
+        }
     }
 
     #[test]
@@ -3166,7 +3274,8 @@ mod tests {
         // A change and a Refresh arrive while the round runs.
         progress.dirty(Source::Albums);
         let report = forced(&remote, &store, &mut progress, NOW + FRESH_SECONDS);
-        assert_eq!(generation(&store), 2, "the round published");
+        assert_eq!(generation(&store), 1, "the round ended: its one changed source failed, so nothing was republished");
+        assert!(progress.work.is_none() && progress.check.is_none(), "the round ended");
         assert!(!report.updating);
         assert_eq!(report.error.as_deref(), Some("This account cannot access this content."));
         assert_eq!(report.retry_after_ms, Some(10_000));
@@ -3818,5 +3927,109 @@ mod tests {
         assert_eq!(generation(&store), 2);
         assert_eq!(store.status().unwrap().items, LIBRARY_ROWS);
         assert_eq!(store.downloaded_at().unwrap(), Some(NOW - 3600));
+    }
+
+    #[test]
+    fn the_playlists_are_walked_again_once_their_last_walk_is_over_an_hour_old() {
+        for (minutes, walked) in [(59, false), (61, true)] {
+            let (_folder, store) = open();
+            let remote = FakeRemote::new(library());
+            let mut progress = Progress::default();
+            sync(&remote, &store, &mut progress, NOW);
+            assert_eq!(store.downloaded_at_of(Source::Playlists).unwrap(), Some(NOW));
+            let later = NOW + minutes * 60;
+            let before = remote.calls().len();
+            let reports = sync(&remote, &store, &mut progress, later);
+            assert!(reports.iter().all(|report| report.error.is_none()), "{minutes} min: {reports:?}");
+            let calls = calls_since(&remote, before);
+            assert_eq!(marks_read(&calls), 5, "{minutes} min: {calls:?}");
+            let downloads: Vec<&String> = calls.iter().filter(|call| !call.starts_with("mark:")).collect();
+            if walked {
+                assert_eq!(times(&calls, "folder:root:0"), 1, "{minutes} min: the playlists are walked again: {calls:?}");
+                assert!(downloads.iter().all(|call| call.starts_with("folder:")), "{minutes} min: only them: {downloads:?}");
+                assert_eq!(generation(&store), 2, "{minutes} min: the walk is published");
+                assert_eq!(store.status().unwrap().items, LIBRARY_ROWS);
+                assert_eq!(store.downloaded_at_of(Source::Playlists).unwrap(), Some(later));
+                assert_eq!(store.downloaded_at_of(Source::Albums).unwrap(), Some(NOW), "the other sources were not downloaded");
+            } else {
+                assert!(downloads.is_empty(), "{minutes} min: an unchanged collection walked recently is only checked: {calls:?}");
+                assert_eq!(generation(&store), 1, "{minutes} min");
+                assert_eq!(store.downloaded_at_of(Source::Playlists).unwrap(), Some(NOW));
+            }
+        }
+    }
+
+    #[test]
+    fn a_round_whose_every_changed_source_failed_publishes_nothing() {
+        let (_folder, store) = open();
+        let remote = FakeRemote::new(library());
+        let mut progress = Progress::default();
+        sync(&remote, &store, &mut progress, NOW);
+        let published = store.status().unwrap();
+        remote.lock().tracks.insert(0, track(900));
+        remote.fail("favorites:tracks:500", refused());
+
+        let last = sync(&remote, &store, &mut progress, NOW + FRESH_SECONDS).pop().unwrap();
+        assert_eq!(last.error.as_deref(), Some("This account cannot access this content."));
+        assert!(!last.updating, "{last:?}");
+        assert_eq!(last.retry_after_ms, Some(ERROR_RETRY_SECONDS as u64 * 1000));
+        assert!(progress.work.is_none() && progress.check.is_none(), "nothing is left building");
+        let status = store.status().unwrap();
+        assert_eq!((status.generation, status.revision, status.items), (published.generation, published.revision, published.items),
+            "the same rows are not published again");
+        assert_eq!(status.checked_at, NOW + FRESH_SECONDS, "the check is recorded");
+        assert_eq!(rows_of(&store, Source::Tracks), 900);
+        assert!(store.marks().unwrap().contains(&(Source::Tracks, 900, "3000".to_string())),
+            "the tracks keep the mark of the rows the copy has");
+
+        // After the round's wait the failed source is fetched again, and published.
+        let before = remote.calls().len();
+        let last = sync(&remote, &store, &mut progress, NOW + FRESH_SECONDS + ERROR_RETRY_SECONDS).pop().unwrap();
+        assert!(last.error.is_none(), "{last:?}");
+        assert_eq!(times(&calls_since(&remote, before), "favorites:tracks:0"), 1);
+        assert!(generation(&store) > published.generation, "the round that downloaded the tracks published");
+        assert_eq!(rows_of(&store, Source::Tracks), 901);
+        assert!(store.marks().unwrap().contains(&(Source::Tracks, 901, "3900".to_string())));
+    }
+
+    #[test]
+    fn a_mixes_cursor_given_again_fails_the_mixes_alone() {
+        let (_folder, store) = open();
+        let mut fake = library();
+        // The first page gives A, A gives B, and B gives A again.
+        for (asked, next) in [("", "A"), ("A", "B"), ("B", "A")] {
+            fake.mix_cursors.insert(asked.to_string(), next.to_string());
+        }
+        let remote = FakeRemote::new(fake);
+        let mut progress = Progress::default();
+        let last = sync(&remote, &store, &mut progress, NOW).pop().unwrap();
+        assert_eq!(last.error.as_deref(), Some(TOO_LARGE));
+        assert!(!last.updating, "{last:?}");
+        let calls = remote.calls();
+        for page in ["mixes:", "mixes:A", "mixes:B"] {
+            assert_eq!(times(&calls, page), 1, "{page}: {calls:?}");
+        }
+        assert_eq!(rows_of(&store, Source::Mixes), 0, "the mixes have nothing on a first sync");
+        assert!(!marked(&store, Source::Mixes));
+        assert_eq!(store.status().unwrap().items, LIBRARY_ROWS - library_rows(Source::Mixes), "the rest is published");
+    }
+
+    #[test]
+    fn a_step_for_a_page_the_user_opened_looks_up_two_pictures_at_most() {
+        let (_folder, store) = open();
+        let remote = FakeRemote::new(pictureless(5));
+        let mut progress = Progress::default();
+        for _ in 0..10 {
+            if !advance(&remote, &store, &mut progress, USER, NOW, false, 0).updating {
+                break;
+            }
+        }
+        assert_eq!(generation(&store), 1);
+        let covers = |remote: &FakeRemote| remote.calls().iter().filter(|call| call.starts_with("cover:")).count();
+        assert_eq!(covers(&remote), 0, "a step without a picture budget looks up none");
+        advance(&remote, &store, &mut progress, USER, NOW, false, OPEN_PICTURE_REQUESTS);
+        assert_eq!(covers(&remote), OPEN_PICTURE_REQUESTS, "a page the user opened looks up two pictures");
+        advance(&remote, &store, &mut progress, USER, NOW, false, MAX_REQUESTS_PER_STEP);
+        assert_eq!(covers(&remote), 5, "a step the host asked for by itself looks up the rest");
     }
 }

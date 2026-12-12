@@ -9,8 +9,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 const MAX_REFERENCE_BYTES: usize = 16_384;
+/// The longest search text kept, in bytes; a longer one is cut at a
+/// character boundary, never refused.
 const MAX_TEXT_BYTES: usize = 256;
-const MAX_TEXT_WORDS: usize = 16;
 /// Folders a choice lists: with "All folders" and "Top level", the 256
 /// options a host control takes.
 const MAX_FOLDER_OPTIONS: usize = 254;
@@ -231,9 +232,10 @@ pub fn filter_controls(view: View, locale: &str, folders: &[(String, String)]) -
 }
 
 /// What the reader narrowed the view to. For `owner`, `folder` and
-/// `mix_kind`, an empty string and `"all"` both mean everything.
+/// `mix_kind`, an empty string and `"all"` both mean everything. A key this
+/// version does not know is ignored, so a saved route never stops opening.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Filters {
     pub text: String,
     pub hires: bool,
@@ -244,15 +246,28 @@ pub struct Filters {
 }
 
 impl Filters {
+    /// The choices must name one the view offers. The search text is never
+    /// refused: it was cut to `MAX_TEXT_BYTES` when read, and the copy reads
+    /// its first sixteen words.
     fn check(&self) -> Result<()> {
         let folder = matches!(self.folder.as_str(), "" | "all" | "root") || self.folder.starts_with("folder:");
-        let valid = self.text.len() <= MAX_TEXT_BYTES
-            && self.text.split_whitespace().count() <= MAX_TEXT_WORDS
-            && matches!(self.owner.as_str(), "" | "all" | "me" | "tidal" | "other")
+        let valid = matches!(self.owner.as_str(), "" | "all" | "me" | "tidal" | "other")
             && matches!(self.mix_kind.as_str(), "" | "all" | "mix" | "radio")
             && folder;
         if valid { Ok(()) } else { Err(Failure::invalid("Invalid library filters.")) }
     }
+}
+
+/// `text` cut to at most `MAX_TEXT_BYTES`, at a character boundary.
+fn clipped(mut text: String) -> String {
+    if text.len() > MAX_TEXT_BYTES {
+        let mut end = MAX_TEXT_BYTES;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+    }
+    text
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -271,7 +286,9 @@ impl Selection {
     }
 
     /// The selection a request asks for: its reference, then its filters and
-    /// order. New filters or a new order restart the listing.
+    /// order. New filters or a new order restart the listing. A search text
+    /// too long is cut, and an order the view does not offer becomes its
+    /// default one, so a saved route always opens.
     pub fn read(request: &Value) -> Result<Selection> {
         let reference = request["ref"].as_str().unwrap_or("library:all");
         let invalid = || Failure::invalid("Invalid library reference.");
@@ -292,13 +309,16 @@ impl Selection {
             selection.generation = None;
         }
         if let Some(order) = request.get("order").filter(|value| !value.is_null()) {
-            selection.order = order.as_str().and_then(Order::parse).ok_or_else(|| Failure::invalid("Invalid library order."))?;
+            selection.order = order.as_str().and_then(Order::parse).unwrap_or(orders(selection.view)[0]);
             selection.cursor = None;
             selection.generation = None;
         }
+        selection.filters.text = clipped(std::mem::take(&mut selection.filters.text));
         selection.filters.check()?;
         if !orders(selection.view).contains(&selection.order) {
-            return Err(Failure::invalid("Invalid library order."));
+            selection.order = orders(selection.view)[0];
+            selection.cursor = None;
+            selection.generation = None;
         }
         Ok(selection)
     }
@@ -384,25 +404,46 @@ mod tests {
     #[test]
     fn invalid_input_is_rejected() {
         assert_eq!(code(Selection::read(&json!({"ref": "library:videos"}))), -32602);
-        assert_eq!(code(Selection::read(&json!({"ref": "library:albums", "order": "duration"}))), -32602);
         assert_eq!(code(Selection::read(&json!({"ref": "library:playlists", "filters": {"owner": "x"}}))), -32602);
         assert_eq!(code(Selection::read(&json!({"ref": "library:mixes", "filters": {"mix_kind": "x"}}))), -32602);
         assert_eq!(code(Selection::read(&json!({"ref": "library:playlists", "filters": {"folder": "x"}}))), -32602);
-        let long = "a".repeat(257);
-        assert_eq!(code(Selection::read(&json!({"ref": "library:all", "filters": {"text": long}}))), -32602);
-        let words = vec!["w"; 17].join(" ");
-        assert_eq!(code(Selection::read(&json!({"ref": "library:all", "filters": {"text": words}}))), -32602);
-        let sixteen = vec!["w"; 16].join(" ");
-        assert!(Selection::read(&json!({"ref": "library:all", "filters": {"text": sixteen}})).is_ok());
         assert_eq!(code(Selection::read(&json!({"ref": "library:v1:***"}))), -32602);
         let unknown = encode(&json!({"view": "all", "filters": {}, "order": "added", "cursor": null, "generation": null, "extra": 1}));
         assert_eq!(code(Selection::read(&json!({"ref": unknown}))), -32602);
-        let unknown_filter = encode(&json!({"view": "all", "filters": {"nope": 1}, "order": "added", "cursor": null, "generation": null}));
-        assert_eq!(code(Selection::read(&json!({"ref": unknown_filter}))), -32602);
-        let bad_order = encode(&json!({"view": "albums", "filters": {}, "order": "duration", "cursor": null, "generation": null}));
-        assert_eq!(code(Selection::read(&json!({"ref": bad_order}))), -32602);
         let huge = format!("library:v1:{}", "A".repeat(16385));
         assert_eq!(code(Selection::read(&json!({"ref": huge}))), -32602);
+    }
+
+    #[test]
+    fn a_search_never_strands_a_route() {
+        // A long search text is cut at a character boundary, never refused.
+        let cjk = "\u{97f3}".repeat(300);
+        let read = Selection::read(&json!({"ref": "library:all", "filters": {"text": cjk}})).unwrap();
+        assert!(read.filters.text.len() <= MAX_TEXT_BYTES, "{} bytes", read.filters.text.len());
+        assert_eq!(read.filters.text, "\u{97f3}".repeat(MAX_TEXT_BYTES / 3), "cut at a character boundary");
+        assert!(cjk.starts_with(&read.filters.text));
+        let saved = encode(&json!({"view": "all", "filters": {"text": "a".repeat(300)}, "order": "added", "cursor": null,
+            "generation": null}));
+        assert_eq!(Selection::read(&json!({"ref": saved})).unwrap().filters.text, "a".repeat(MAX_TEXT_BYTES),
+            "a saved route with a long text opens too");
+        // More than sixteen words are accepted; the copy reads the first sixteen.
+        let words = vec!["w"; 20].join(" ");
+        assert_eq!(Selection::read(&json!({"ref": "library:all", "filters": {"text": words.clone()}})).unwrap().filters.text, words);
+        // A filter key this version does not know is ignored.
+        let unknown_filter = encode(&json!({"view": "all", "filters": {"nope": 1, "text": "x"}, "order": "added", "cursor": null,
+            "generation": null}));
+        assert_eq!(Selection::read(&json!({"ref": unknown_filter})).unwrap().filters.text, "x");
+        let asked = Selection::read(&json!({"ref": "library:albums", "filters": {"nope": true, "hires": true}})).unwrap();
+        assert!(asked.filters.hires);
+        // An order the view does not offer opens its default order.
+        let ordered = Selection::read(&json!({"ref": "library:albums", "order": "duration"})).unwrap();
+        assert_eq!(ordered.order, orders(View::Albums)[0]);
+        let unknown_order = Selection::read(&json!({"ref": "library:tracks", "order": "loudest"})).unwrap();
+        assert_eq!(unknown_order.order, orders(View::Tracks)[0]);
+        let saved_order = encode(&json!({"view": "albums", "filters": {}, "order": "duration", "cursor": "c", "generation": 3}));
+        let reopened = Selection::read(&json!({"ref": saved_order})).unwrap();
+        assert_eq!(reopened.order, Order::Added);
+        assert!(reopened.cursor.is_none() && reopened.generation.is_none(), "the listing restarts in its default order");
     }
 
     #[test]

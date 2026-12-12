@@ -16,8 +16,8 @@ use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
-use store::{Store, STALE_CURSOR};
-use sync::{advance, Progress, Remote, StepReport, TidalRemote};
+use store::{Store, NO_ACCOUNT, STALE_CURSOR};
+use sync::{advance, Progress, Remote, StepReport, TidalRemote, MAX_REQUESTS_PER_STEP, OPEN_PICTURE_REQUESTS};
 
 /// Rows per page when the host does not ask for fewer.
 const MAX_PAGE: u64 = 100;
@@ -25,6 +25,13 @@ const MAX_PAGE: u64 = 100;
 const STALE_CODE: i64 = -32010;
 /// The shortest wait the host is asked for while the copy updates.
 const MIN_REFRESH_MS: u64 = 250;
+/// The shortest wait the host is asked for by the reply that holds back a
+/// new error. The host refuses a reply that carries an error whole and asks
+/// again at the pace of the last reply it took; this one sets that pace.
+const HELD_REFRESH_MS: u64 = 1000;
+/// What a reply says when the account's copy cannot be opened or read, even
+/// after it was deleted and created again.
+pub const UNOPENABLE: &str = "The library copy could not be opened.";
 
 /// The views in the order the sidebar lists them, with their icons.
 const VIEWS: [(View, &str); 6] = [
@@ -46,6 +53,10 @@ struct AccountCopy {
     dirty: Mutex<BTreeSet<Source>>,
     /// The last step's report, for answers given while another step runs.
     last: Mutex<StepReport>,
+    /// The English text of the error the last reply would carry: held back
+    /// from that reply when it was new, carried by every reply after it.
+    /// `None` once a reply has no error to carry.
+    shown: Mutex<Option<String>>,
 }
 
 impl AccountCopy {
@@ -56,6 +67,7 @@ impl AccountCopy {
             progress: Mutex::new(Progress::default()),
             dirty: Mutex::new(BTreeSet::new()),
             last: Mutex::new(StepReport::default()),
+            shown: Mutex::new(None),
         }
     }
 }
@@ -115,7 +127,9 @@ impl Library {
 
     /// One page of a view, from the signed-in account's copy, after one step
     /// of its sync. A cursor of a copy that was replaced since answers -32010
-    /// with the reference that restarts the selection.
+    /// with the reference that restarts the selection. A copy that cannot be
+    /// read is deleted and created again once; if that fails too, the answer
+    /// is `UNOPENABLE`, translated.
     pub fn page(&self, params: &Value, locale: &str) -> Result<Value> {
         let mut selection = Selection::read(params)?;
         let limit = params["limit"].as_u64().unwrap_or(MAX_PAGE).clamp(1, MAX_PAGE) as usize;
@@ -123,15 +137,29 @@ impl Library {
         if user.is_empty() {
             return Err(Failure::new("Sign in to Tidal first.").code(-32001).outcome("no token"));
         }
-        let copy = self.copy(&user)?;
+        let translated = |failure: Failure| Failure { message: tr(locale, &failure.message), ..failure };
+        let mut copy = self.copy(&user).map_err(translated)?;
         let continuation = selection.cursor.is_some();
         let force = params["refresh"] == true && !continuation;
-        let report = self.step(&copy, &user, force, continuation);
+        let mut report = self.step(&copy, &user, force, continuation);
         let view = selection.view;
-        let page = match copy.store.query(view, &selection.filters, selection.order, selection.cursor.as_deref(), limit) {
+        let read = |copy: &AccountCopy| {
+            copy.store.query(view, &selection.filters, selection.order, selection.cursor.as_deref(), limit)
+        };
+        let page = match read(&*copy) {
             Ok(page) => page,
             Err(failure) if failure.message == STALE_CURSOR => return Err(stale(selection)),
-            Err(failure) => return Err(failure),
+            Err(failure) if failure.code != -32000 => return Err(failure),
+            Err(failure) => {
+                eprintln!("The library copy could not be read; it is created again: {}", failure.message);
+                copy = self.recreate(&user, &copy).map_err(translated)?;
+                report = self.step(&copy, &user, force, continuation);
+                match read(&*copy) {
+                    Ok(page) => page,
+                    Err(failure) if failure.message == STALE_CURSOR => return Err(stale(selection)),
+                    Err(_) => return Err(Failure::new(tr(locale, UNOPENABLE))),
+                }
+            }
         };
         let status = page.status.clone();
         if selection.generation.is_some_and(|generation| generation != status.generation) {
@@ -140,10 +168,24 @@ impl Library {
         // The host drops the rows of a reply that carries an error, so the
         // sync's error is told only while the copy has no rows to show: none
         // published yet, or one published empty.
-        let error = if status.generation == 0 || status.items == 0 {
-            report.error.as_deref().map(|text| tr(locale, text))
-        } else {
-            None
+        let due = if status.generation == 0 || status.items == 0 { report.error.clone() } else { None };
+        // The host refuses a reply that carries an error whole, and asks
+        // again at the pace of the last reply it took. A new error is held
+        // back from one reply that says the copy is updating and sets a pace
+        // of a second or more; every reply after it carries the error.
+        let (error, held) = {
+            let mut shown = lock(&copy.shown);
+            match due {
+                None => {
+                    *shown = None;
+                    (None, false)
+                }
+                Some(text) if shown.as_deref() == Some(text.as_str()) => (Some(tr(locale, &text)), false),
+                Some(text) => {
+                    *shown = Some(text);
+                    (None, true)
+                }
+            }
         };
         let folders = if view == View::Playlists { copy.store.folders().unwrap_or_default() } else { Vec::new() };
         let filters = presented(&selection.filters);
@@ -176,7 +218,7 @@ impl Library {
             "has_more": page.has_more,
             "revision": format!("{}:{}", status.generation, status.revision),
             "loading": status.generation == 0,
-            "updating": report.updating,
+            "updating": report.updating || held,
             "sync_loaded": report.loaded,
             "error": error,
             "offline": report.offline,
@@ -188,7 +230,9 @@ impl Library {
             "actions": {"favorite": true},
             "playlist_edit": view == View::Playlists,
         });
-        if report.updating {
+        if held {
+            reply["refresh_after_ms"] = json!(report.retry_after_ms.unwrap_or(0).max(HELD_REFRESH_MS));
+        } else if report.updating {
             reply["refresh_after_ms"] = json!(report.retry_after_ms.unwrap_or(0).max(MIN_REFRESH_MS));
         }
         Ok(reply)
@@ -225,6 +269,12 @@ impl Library {
         }
     }
 
+    /// The sources the account's own actions marked for the next step.
+    #[cfg(test)]
+    pub(crate) fn pending_changes(&self) -> BTreeSet<Source> {
+        self.existing().map(|copy| lock(&copy.dirty).clone()).unwrap_or_default()
+    }
+
     /// The copy of `user`'s collection, opened on first use. There is one
     /// `Store` per account: the map's lock covers the open.
     fn copy(&self, user: &str) -> Result<Arc<AccountCopy>> {
@@ -232,7 +282,7 @@ impl Library {
         if let Some(found) = copies.get(user) {
             return Ok(found.clone());
         }
-        let store = Store::open(&self.data, user)?;
+        let store = open_store(&self.data, user)?;
         let remote = match &self.remote {
             Some(remote) => remote.clone(),
             None => Arc::new(TidalRemote::new(self.client.clone(), user)) as Arc<dyn Remote>,
@@ -240,6 +290,23 @@ impl Library {
         let found = Arc::new(AccountCopy::new(store, remote));
         copies.insert(user.to_string(), found.clone());
         Ok(found)
+    }
+
+    /// Replaces `user`'s copy that could not be read: deletes it and opens a
+    /// new one, which downloads the collection again. A copy another request
+    /// already replaced is used as it is.
+    fn recreate(&self, user: &str, broken: &Arc<AccountCopy>) -> Result<Arc<AccountCopy>> {
+        {
+            let mut copies = lock(&self.copies);
+            if copies.get(user).is_some_and(|open| Arc::ptr_eq(open, broken)) {
+                copies.remove(user);
+                broken.store.close();
+                if let Err(error) = store::delete_account(&self.data, user) {
+                    eprintln!("The library copy that could not be read could not be deleted: {error}");
+                }
+            }
+        }
+        self.copy(user)
     }
 
     /// The signed-in account's copy when it is open or on disk. A change
@@ -283,9 +350,31 @@ impl Library {
         for source in dirty {
             progress.dirty(source);
         }
-        let report = advance(&*copy.remote, &copy.store, &mut progress, user, now, force);
+        // While the copy updates the host asks again by itself, and the step
+        // has every request for pictures; otherwise the user opened the page,
+        // which pictures never hold up.
+        let pictures = if lock(&copy.last).updating { MAX_REQUESTS_PER_STEP } else { OPEN_PICTURE_REQUESTS };
+        let report = advance(&*copy.remote, &copy.store, &mut progress, user, now, force, pictures);
         *lock(&copy.last) = report.clone();
         report
+    }
+}
+
+/// Opens `user`'s copy. One that cannot be opened (a damaged file, one
+/// SQLite cannot read) is deleted and created again once, and the collection
+/// downloads again; a second failure answers `UNOPENABLE`, never SQLite's
+/// own words. An account id that cannot name a copy is not retried.
+fn open_store(data: &Path, user: &str) -> Result<Store> {
+    match Store::open(data, user) {
+        Ok(store) => Ok(store),
+        Err(failure) if failure.message == NO_ACCOUNT => Err(failure),
+        Err(failure) => {
+            eprintln!("The library copy could not be opened; it is created again: {}", failure.message);
+            if let Err(error) = store::delete_account(data, user) {
+                eprintln!("The library copy that could not be opened could not be deleted: {error}");
+            }
+            Store::open(data, user).map_err(|_| Failure::new(UNOPENABLE))
+        }
     }
 }
 
@@ -732,11 +821,99 @@ mod tests {
     fn a_first_sync_waiting_for_a_sign_in_says_so() {
         let setup = setup(collection());
         setup.remote.fail_token(Failure::new("Sign in to Tidal first.").code(-32001).outcome("no token"));
+        let held = page(&setup.library, json!({"ref": "library:all"}));
+        assert_eq!(held["loading"], true, "nothing was published: {held}");
+        assert!(held["error"].is_null(), "a new error is held back from one reply: {held}");
+        assert_eq!(held["updating"], true, "the round waits for the account: {held}");
+        assert_eq!(held["retry_after_ms"], 30_000);
+        assert_eq!(held["refresh_after_ms"], 30_000, "the host asks again when the wait ends: {held}");
         let answer = page(&setup.library, json!({"ref": "library:all"}));
-        assert_eq!(answer["loading"], true, "nothing was published: {answer}");
-        assert_eq!(answer["error"], "Sign in to Tidal again.", "{answer}");
-        assert_eq!(answer["updating"], true, "the round waits for the account: {answer}");
-        assert_eq!(answer["retry_after_ms"], 30_000);
+        assert_eq!(answer["error"], "Sign in to Tidal again.", "the next reply carries it: {answer}");
+        assert_eq!(answer["updating"], true, "{answer}");
+    }
+
+    /// Asks for the first page until the sync reports an error; that reply.
+    fn first_error(library: &Library) -> Value {
+        let copy = library.copy("7").unwrap();
+        for _ in 0..20 {
+            let answer = page(library, json!({"ref": "library:all"}));
+            if lock(&copy.last).error.is_some() {
+                return answer;
+            }
+        }
+        panic!("the sync never reported an error");
+    }
+
+    /// A reply that holds back a new error: nothing to show, still
+    /// updating, and the host asked to come back in a second or more.
+    fn assert_held(answer: &Value, case: &str) {
+        assert!(answer["error"].is_null(), "{case}: {answer}");
+        assert_eq!(answer["updating"], true, "{case}: {answer}");
+        let retry = answer["retry_after_ms"].as_u64().unwrap_or(0);
+        assert_eq!(answer["refresh_after_ms"].as_u64(), Some(retry.max(HELD_REFRESH_MS)), "{case}: {answer}");
+    }
+
+    #[test]
+    fn a_new_error_is_held_back_from_one_reply_then_carried() {
+        // A round that ended: every source but the mixes is refused, and the
+        // copy published has no rows.
+        let setup = setup(collection());
+        let text = "This account cannot access this content.";
+        for source in Source::ALL.into_iter().filter(|source| *source != Source::Mixes) {
+            let mut refusal = Failure::new(text);
+            refusal.status = Some(403);
+            setup.remote.refuse(source, refusal);
+        }
+        let held = first_error(&setup.library);
+        assert_held(&held, "ended");
+        assert_eq!(held["refresh_after_ms"], 10_000, "the round's wait sets the pace: {held}");
+        let carried = page(&setup.library, json!({"ref": "library:all"}));
+        assert_eq!(carried["error"], text, "{carried}");
+        assert_eq!(carried["updating"], false, "{carried}");
+        let again = page(&setup.library, json!({"ref": "library:all"}));
+        assert_eq!(again["error"], text, "the same error is not held back twice: {again}");
+
+        // A different error later is held back once again.
+        setup.remote.fail_token(Failure::new("Sign in to Tidal first.").code(-32001).outcome("no token"));
+        let held = page(&setup.library, json!({"ref": "library:all", "refresh": true}));
+        assert_held(&held, "account");
+        assert_eq!(held["refresh_after_ms"], 30_000, "{held}");
+        let carried = page(&setup.library, json!({"ref": "library:all"}));
+        assert_eq!(carried["error"], "Sign in to Tidal again.", "{carried}");
+    }
+
+    #[test]
+    fn a_copy_that_cannot_be_saved_holds_its_error_back_once() {
+        let setup = setup(collection());
+        let copy = setup.library.copy("7").unwrap();
+        copy.store.fail_next("begin", Failure::new("Library copy: disk I/O error"));
+        let held = first_error(&setup.library);
+        assert_held(&held, "local");
+        assert_eq!(held["loading"], true, "{held}");
+        let carried = page(&setup.library, json!({"ref": "library:all"}));
+        assert_eq!(carried["error"], "The library copy could not be saved.", "never the copy's own words: {carried}");
+    }
+
+    #[test]
+    fn a_reply_without_an_error_clears_the_one_shown() {
+        let setup = setup(collection());
+        setup.remote.fail_token(Failure::new("Sign in to Tidal first.").code(-32001).outcome("no token"));
+        assert_held(&page(&setup.library, json!({"ref": "library:all"})), "first");
+        assert!(!page(&setup.library, json!({"ref": "library:all"}))["error"].is_null());
+        let copy = setup.library.copy("7").unwrap();
+        assert_eq!(lock(&copy.shown).as_deref(), Some("Sign in to Tidal again."));
+        // The account answers again: a Refresh ends the wait and the first sync publishes.
+        setup.remote.0.lock().unwrap().token = None;
+        let mut answer = page(&setup.library, json!({"ref": "library:all", "refresh": true}));
+        for _ in 0..20 {
+            if answer["updating"] == false {
+                break;
+            }
+            answer = page(&setup.library, json!({"ref": "library:all"}));
+        }
+        assert_eq!(answer["updating"], false, "{answer}");
+        assert!(answer["error"].is_null(), "{answer}");
+        assert!(lock(&copy.shown).is_none(), "a reply without an error clears it");
     }
 
     #[test]
@@ -843,5 +1020,60 @@ mod tests {
         setup.library.changed(Source::Albums);
         setup.library.removed("album:5");
         assert!(!setup.folder.path().join("library").exists());
+    }
+
+    #[test]
+    fn a_page_the_user_opens_looks_up_two_pictures_at_most() {
+        let mut fake = collection();
+        fake.artists = (1..=20)
+            .map(|n| json!({"created": ADDED, "item": {"id": 100 + n, "name": format!("Artist {n}"), "picture": null}}))
+            .collect();
+        let setup = setup(fake);
+        publish(&setup.library);
+        let calls = setup.remote.calls();
+        let answer = page(&setup.library, json!({"ref": "library:profiles"}));
+        assert_eq!(answer["updating"], false, "{answer}");
+        assert_eq!(setup.remote.calls() - calls, OPEN_PICTURE_REQUESTS, "the page asked Tidal for two pictures only");
+    }
+
+    #[test]
+    fn a_copy_that_cannot_be_opened_is_created_again() {
+        let setup = setup(collection());
+        let folder = setup.folder.path().join("library");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("7.sqlite"), b"not a database, only bytes that mean nothing to SQLite ".repeat(80)).unwrap();
+        let answer = page(&setup.library, json!({"ref": "library:all"}));
+        assert!(answer["error"].is_null(), "{answer}");
+        assert_eq!(answer["loading"], true, "the collection downloads again: {answer}");
+        let published = publish(&setup.library);
+        assert!(!refs(&published).is_empty(), "the new copy is filled and read: {published}");
+    }
+
+    #[test]
+    fn a_copy_that_cannot_be_created_again_says_so_translated() {
+        let setup = setup(collection());
+        // A folder where the copy's file goes: it can be neither opened nor deleted.
+        let blocked = setup.folder.path().join("library").join("7.sqlite");
+        std::fs::create_dir_all(blocked.join("inside")).unwrap();
+        let failure = setup.library.page(&json!({"ref": "library:all"}), "es").err().expect("no copy, no page");
+        assert_eq!(failure.message, tr("es", UNOPENABLE));
+        assert_ne!(failure.message, UNOPENABLE, "the catalog translates it");
+        assert!(!failure.message.contains("Library copy"), "never SQLite's own words: {}", failure.message);
+    }
+
+    #[test]
+    fn a_copy_that_cannot_be_read_is_created_again() {
+        let setup = setup(collection());
+        publish(&setup.library);
+        let broken = setup.library.copy("7").unwrap();
+        broken.store.fail_next("query", Failure::new("Library copy: database disk image is malformed"));
+        let answer = page(&setup.library, json!({"ref": "library:albums"}));
+        assert!(answer["error"].is_null(), "never SQLite's own words: {answer}");
+        assert_eq!(answer["loading"], true, "a new copy downloads the collection again: {answer}");
+        let copy = setup.library.copy("7").unwrap();
+        assert!(!Arc::ptr_eq(&copy, &broken), "the copy was replaced");
+        assert!(broken.store.status().is_err(), "the broken copy let go of its file before it was deleted");
+        let published = publish(&setup.library);
+        assert!(!refs(&published).is_empty(), "{published}");
     }
 }
