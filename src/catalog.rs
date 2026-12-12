@@ -5,6 +5,7 @@ use crate::credits::Credits;
 use crate::descriptions::description;
 use crate::folders::collection as folder_collection;
 use crate::i18n::{tr, tr_with};
+use crate::library::selection::{Selection, View};
 use crate::items::{card, header_card, ident, reference, shelf, unbox};
 use crate::json::{at, dumps_spaced, first, fold, int_at, list_at, param_int, quote_all, sha256_hex, str_at, text, truthy, unquote};
 use crate::playlist_items::PlaylistItems;
@@ -781,8 +782,13 @@ impl Catalog {
                 let rows: Vec<Value> = if kind != "mixed" { mapped_rows.clone() } else {
                     mapped_rows.iter().filter(|row| row["kind"] != "track").cloned().collect()
                 };
-                let mut section = shelf(&format!("{stable}:{kind}"), &text(at(module, "title")), &kind, rows,
-                    more.as_ref().map(|link| format!("browse:{}", quote_all(link))));
+                let mut more_ref = more.as_ref().map(|link| format!("browse:{}", quote_all(link)));
+                if self.collections() {
+                    if let Some(view) = collection_view_of(module) {
+                        more_ref = Some(Selection::link(view));
+                    }
+                }
+                let mut section = shelf(&format!("{stable}:{kind}"), &text(at(module, "title")), &kind, rows, more_ref);
                 if kind == "mixed" {
                     section["previous_ids"] = json!(groups.iter().map(|(name, _)| format!("{stable}:{name}")).collect::<Vec<_>>());
                     if let Some((_, tracks)) = groups.iter().find(|(name, _)| name == "track") {
@@ -956,6 +962,26 @@ pub fn snapshot_id(rows: &[Value]) -> String {
     sha256_hex(&dumps_spaced(&Value::Array(identities)))[..24].to_string()
 }
 
+/// The library view a home module opens from its "See all", when the module
+/// shows the user's own collection. Recognized by the page id in its view-all
+/// path, never by its (localized) title.
+fn collection_view_of(module: &Value) -> Option<View> {
+    let mut link = at(at(module, "showMore"), "apiPath").clone();
+    if !truthy(&link) {
+        link = at(module, "viewAll").clone();
+    }
+    if link.is_object() {
+        link = at(&link, "apiPath").clone();
+    }
+    let path = text(&link);
+    let segments: Vec<&str> = path.split('/').collect();
+    if segments.last() == Some(&"view-all") && segments.contains(&"YOUR_FAVORITE_ARTISTS") {
+        Some(View::Profiles)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -1049,6 +1075,45 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let catalog = Catalog::new(Arc::new(Client::new(folder.path())), Arc::new(Cache::default()), None);
         (folder, catalog)
+    }
+
+    fn home_module(title: &str, view_all: &str) -> Value {
+        json!({"id": format!("m-{title}"), "type": "ARTIST_LIST", "title": title, "viewAll": view_all,
+               "pagedList": {"items": [{"id": 3, "name": "Artist", "picture": "aa-bb"}]}})
+    }
+
+    fn home_more(catalog: &Catalog, module: Value) -> Value {
+        catalog.document(&json!({"rows": [{"modules": [module]}]}), "home")["shelves"][0]["more"].clone()
+    }
+
+    #[test]
+    fn collection_modules_link_to_the_library() {
+        let (_folder, catalog) = offline_catalog();
+        catalog.set_collections(true);
+        let module = home_module("Tus artistas favoritos", "home/pages/YOUR_FAVORITE_ARTISTS/view-all");
+        assert_eq!(collection_view_of(&module), Some(View::Profiles));
+        let prefixed = home_module("Favorites", "/v2/home/pages/YOUR_FAVORITE_ARTISTS/view-all");
+        assert_eq!(collection_view_of(&prefixed), Some(View::Profiles));
+        assert_eq!(home_more(&catalog, module), json!(Selection::link(View::Profiles)));
+    }
+
+    #[test]
+    fn other_modules_keep_their_link() {
+        let (_folder, catalog) = offline_catalog();
+        catalog.set_collections(true);
+        let module = home_module("Recently played", "home/pages/RECENTLY_PLAYED/view-all");
+        assert_eq!(collection_view_of(&module), None);
+        let on = home_more(&catalog, module.clone());
+        catalog.set_collections(false);
+        assert_eq!(on, home_more(&catalog, module));
+        assert_eq!(on, json!("browse:home%2Fpages%2FRECENTLY_PLAYED%2Fview-all"));
+    }
+
+    #[test]
+    fn without_collections_the_link_stays() {
+        let (_folder, catalog) = offline_catalog();
+        let module = home_module("Your favorite artists", "home/pages/YOUR_FAVORITE_ARTISTS/view-all");
+        assert_eq!(home_more(&catalog, module), json!("browse:home%2Fpages%2FYOUR_FAVORITE_ARTISTS%2Fview-all"));
     }
 
     /// Answers a provider read the way an earlier request leaves it in the cache.
