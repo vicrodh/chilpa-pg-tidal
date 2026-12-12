@@ -27,6 +27,7 @@ url = "2"
 regex = "1"
 uuid = { version = "1", features = ["v4"] }
 chrono = "0.4"
+rusqlite = { version = "=0.40.2", features = ["bundled"] }
 roxmltree = "0.21"
 symphonia-core = "0.5.5"
 symphonia-bundle-flac = "0.5.5"
