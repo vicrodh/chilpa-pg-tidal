@@ -1,6 +1,7 @@
 # Tidal for Chilpa
 
-Version 0.2.7 works with Chilpa 0.1.3 and later. Packages exist for Linux
+Version 0.3.0 works with Chilpa 0.1.3 and later; deleting a playlist folder
+from Chilpa needs the next Chilpa release. Packages exist for Linux
 (x86_64 and arm64), macOS (Apple Silicon and Intel) and Windows (x86_64); the
 Windows package needs Chilpa 0.1.4 or later. Each package is loaded in the
 released Chilpa 0.1.4 on its own platform before it ships.
