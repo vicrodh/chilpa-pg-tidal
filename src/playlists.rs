@@ -156,19 +156,39 @@ impl Playlists {
     }
 
     fn favorite(&self, kind: &str, key: &str, on: bool) -> Result<Value> {
-        if !["album", "artist", "track", "playlist"].contains(&kind) {
+        if !FAVORITE_KINDS.contains(&kind) {
             return Err(Failure::invalid("This item cannot be saved as a favorite."));
         }
-        let path = format!("users/{}/favorites/{kind}s", self.client.user());
-        if on {
-            let field = if kind == "playlist" { "uuids".to_string() } else { format!("{kind}Ids") };
-            let mut data = json!({"onArtifactNotFound": "FAIL"});
-            data[field] = json!(key);
-            self.write(&path, "POST", Some(data), None)?;
-        } else {
-            self.write(&format!("{path}/{key}"), "DELETE", None, None)?;
-        }
+        let (method, path, form, v2) = favorite_request(kind, key, on, &self.client.user());
+        self.client.request(&path, &json!({}), method, form.as_ref(), None, v2, None)?;
         Ok(json!({"changed_refs": [format!("{kind}:{key}")]}))
+    }
+}
+
+/// What can be saved to, or removed from, the account's collection.
+const FAVORITE_KINDS: [&str; 5] = ["album", "artist", "track", "playlist", "mix"];
+
+/// The request that saves (`on`) or removes one favorite of `user`: the
+/// method, the path, the form and whether the path is on v2. `kind` is one of
+/// `FAVORITE_KINDS`. Albums, artists, tracks and playlists are v1 favorites;
+/// mixes and radios are saved on v2, with the mix in the query.
+fn favorite_request(kind: &str, key: &str, on: bool, user: &str) -> (&'static str, String, Option<Value>, bool) {
+    if kind == "mix" {
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("mixIds", key)
+            .append_pair("onArtifactNotFound", "FAIL")
+            .finish();
+        let change = if on { "add" } else { "remove" };
+        return ("PUT", format!("favorites/mixes/{change}?{query}"), None, true);
+    }
+    let path = format!("users/{user}/favorites/{kind}s");
+    if on {
+        let field = if kind == "playlist" { "uuids".to_string() } else { format!("{kind}Ids") };
+        let mut data = json!({"onArtifactNotFound": "FAIL"});
+        data[field] = json!(key);
+        ("POST", path, Some(data), false)
+    } else {
+        ("DELETE", format!("{path}/{key}"), None, false)
     }
 }
 
@@ -219,6 +239,36 @@ mod tests {
         assert_eq!(members(&chosen, &entries).unwrap(), vec![0, 1]);
         assert!(members(&json!([format!("{snapshot}:1:8")]), &entries).is_err());
         assert!(members(&json!(["other:0:7"]), &entries).is_err());
+    }
+
+    #[test]
+    fn favorite_requests_match_tidal() {
+        let pair = |name: &str, value: &str| (name.to_string(), value.to_string());
+        // Albums, artists, tracks and playlists: v1, as before mixes could be saved.
+        for (kind, key, field) in [("album", "4", "albumIds"), ("artist", "3", "artistIds"), ("track", "7", "trackIds"),
+            ("playlist", "aa-bb", "uuids")] {
+            let (method, path, form, v2) = favorite_request(kind, key, true, "9");
+            assert_eq!((method, path.as_str(), v2), ("POST", format!("users/9/favorites/{kind}s").as_str(), false), "{kind}");
+            let sent = form.as_ref().map(crate::client::pairs);
+            assert_eq!(sent, Some(vec![pair("onArtifactNotFound", "FAIL"), pair(field, key)]), "{kind}: the form, in order");
+            assert_eq!(favorite_request(kind, key, false, "9"),
+                ("DELETE", format!("users/9/favorites/{kind}s/{key}"), None, false), "{kind}");
+        }
+
+        // Mixes and radios: v2, the mix in the query, the same for saving and removing.
+        let query = "mixIds=0017abc&onArtifactNotFound=FAIL";
+        assert_eq!(favorite_request("mix", "0017abc", true, "9"),
+            ("PUT", format!("favorites/mixes/add?{query}"), None, true));
+        assert_eq!(favorite_request("mix", "0017abc", false, "9"),
+            ("PUT", format!("favorites/mixes/remove?{query}"), None, true));
+        let (_, path, _, _) = favorite_request("mix", "0017abc", true, "9");
+        let url = url::Url::parse(crate::client::V2).unwrap().join(&path).unwrap();
+        assert_eq!(url.as_str(), format!("https://api.tidal.com/v2/favorites/mixes/add?{query}"), "the client keeps the query");
+        let (_, path, _, _) = favorite_request("mix", "a&b=c d", true, "9");
+        assert_eq!(path, "favorites/mixes/add?mixIds=a%26b%3Dc+d&onArtifactNotFound=FAIL", "a key cannot add to the query");
+
+        assert!(FAVORITE_KINDS.contains(&"mix"));
+        assert!(!FAVORITE_KINDS.contains(&"folder"));
     }
 
     #[test]

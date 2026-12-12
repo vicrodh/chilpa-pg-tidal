@@ -438,6 +438,55 @@ mod tests {
         assert!(row(Source::Mixes, &json!({"title": "No id"}), "7", "").is_none());
     }
 
+    /// A saved mix as `v2/favorites/mixes` lists it (the ledger's M1 shape,
+    /// after tidalapi's MixV2): the mix itself, not wrapped in an entry.
+    fn saved_mix(id: &str, mix_type: &str) -> Value {
+        let image = |width: i64| json!({"url": format!("https://images.tidal.com/0/{id}/{width}.jpg"), "width": width,
+            "height": width});
+        json!({"id": id, "mixType": mix_type, "dateAdded": CREATED, "title": format!("Mix {id}"), "subTitle": "Artist",
+            "images": {"SMALL": image(320), "MEDIUM": image(640), "LARGE": image(1500)},
+            "detailImages": {"SMALL": image(320), "MEDIUM": image(640), "LARGE": image(1500)},
+            "titleTextInfo": {"text": format!("Mix {id}"), "color": "#FFFFFF"},
+            "subTitleTextInfo": {"text": "Artist", "color": "#FFFFFF"},
+            "updated": "2026-12-01T12:30:00.000+0000"})
+    }
+
+    #[test]
+    fn mix_entries_map_to_rows() {
+        let kinds = [("TRACK_MIX", "radio"), ("ARTIST_MIX", "radio"), ("DISCOVERY_MIX", "mix"), ("DAILY_MIX", "mix"),
+            ("NEW_RELEASE_MIX", "mix"), ("WELCOME_MIX", "mix"), ("SONGWRITER_MIX", "mix"), ("PRODUCER_MIX", "mix"),
+            ("HISTORY_ALLTIME_MIX", "mix"), ("HISTORY_MONTHLY_MIX", "mix"), ("HISTORY_YEARLY_MIX", "mix")];
+        for (n, (mix_type, kind)) in kinds.into_iter().enumerate() {
+            let id = format!("{n:03}abc");
+            let found = row(Source::Mixes, &saved_mix(&id, mix_type), "7", "").expect("a saved mix is a row");
+            let reference = format!("mix:{id}");
+            assert_eq!((found.source, found.kind, found.reference.as_str()), (Source::Mixes, "playlist", reference.as_str()),
+                "{mix_type}");
+            assert_eq!(found.mix_kind, kind, "{mix_type}");
+            assert_eq!(found.keys.added, CREATED_MS, "{mix_type}: added is the date it was saved");
+            assert_eq!(found.card["added_at"], CREATED_MS / 1000, "{mix_type}");
+            assert_eq!(found.keys.updated, 1_796_128_200_000, "{mix_type}");
+            assert_eq!(found.card["ref"], format!("mix:{id}"), "{mix_type}");
+            assert_eq!(found.card["title"], format!("Mix {id}"), "{mix_type}");
+            assert_eq!(found.card["subtitle"], "Artist", "{mix_type}");
+            assert_eq!(found.card["favorite"], true, "{mix_type}: a saved mix is saved");
+            assert_eq!(found.card["image"], format!("https://images.tidal.com/0/{id}/640.jpg"), "{mix_type}");
+            assert_eq!((found.owner, found.folder.as_str()), ("", ""), "{mix_type}");
+        }
+
+        // Only the text infos name it, and the date ends in Z.
+        let mut spare = saved_mix("abc999", "ARTIST_MIX");
+        for field in ["title", "subTitle"] {
+            spare.as_object_mut().unwrap().remove(field);
+        }
+        spare["dateAdded"] = json!("2026-11-18T13:08:16.380Z");
+        let spare = row(Source::Mixes, &spare, "7", "").expect("a saved mix named by its text infos is a row");
+        assert_eq!(spare.card["title"], "Mix abc999");
+        assert_eq!(spare.card["subtitle"], "Artist");
+        assert_eq!(spare.keys.added, CREATED_MS);
+        assert_eq!(spare.search_text, "mix abc999 artist ");
+    }
+
     #[test]
     fn dates_become_epoch_milliseconds() {
         assert_eq!(millis(&json!(CREATED)), CREATED_MS);

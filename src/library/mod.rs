@@ -317,8 +317,8 @@ mod tests {
         token: Option<Failure>,
         /// Token checks made.
         readies: usize,
-        /// Sources whose marks Tidal refuses, and how. Mixes answer as
-        /// `TidalRemote` does: nothing, without a request.
+        /// Sources whose marks Tidal refuses, and how. Mixes answer as an
+        /// account that saved none, without a request.
         refused: Vec<(Source, Failure)>,
     }
 
@@ -437,8 +437,8 @@ mod tests {
             "data": {"uuid": format!("pl-{n}"), "title": format!("Playlist {n}"), "creator": {"id": 7}, "type": "USER"}})
     }
 
-    /// Six albums, three artists, four tracks and three playlists; no mixes,
-    /// as Tidal gives none today.
+    /// Six albums, three artists, four tracks and three playlists; no saved
+    /// mixes.
     fn collection() -> Fake {
         Fake {
             albums: (1..=6).map(album).collect(),
@@ -535,7 +535,7 @@ mod tests {
             assert_eq!(active[0]["ref"], format!("library:{id}"));
             assert_eq!(answer["show_tabs"], view == View::All, "{id}");
             let listed = !answer["items"].as_array().unwrap().is_empty();
-            assert_eq!(listed, view != View::Mixes, "{id} lists its rows; mixes have none yet");
+            assert_eq!(listed, view != View::Mixes, "{id} lists its rows; this account saved no mixes");
             assert!(answer["next"].is_null(), "{id} fits one page");
             assert_eq!(answer["has_more"], false, "{id}");
             assert_eq!(revision(&answer).0, 1, "{id}");

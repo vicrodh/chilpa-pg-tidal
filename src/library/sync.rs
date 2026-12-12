@@ -36,7 +36,7 @@ use crate::client::Client;
 use crate::folders::{folder_id, PATH as FOLDERS_PATH};
 use crate::images::{image_url, ImageUse};
 use crate::items::{ident, unbox};
-use crate::json::{at, first, int_at, list_at, text};
+use crate::json::{at, first, int_at, list_at, sha256_hex, text};
 use crate::library::rows::{row, Row, Source};
 use crate::library::store::{Mark, Store, INTERRUPTED};
 use crate::state::{Failure, Result};
@@ -59,6 +59,9 @@ pub const REFETCH_SECONDS: i64 = 86_400;
 pub const SYNC_PAGE: i64 = 500;
 /// Entries per request of the folder walk, like `folders::collection`.
 pub const FOLDER_PAGE: i64 = 50;
+/// Saved mixes per request, as Tidal's own clients ask for them; the mark
+/// reads one such page too.
+pub const MIXES_PAGE: i64 = 50;
 pub const MAX_FOLDERS: usize = 1000;
 pub const MAX_SOURCE_ROWS: i64 = 100_000;
 /// Artists whose missing picture a step may look up.
@@ -112,6 +115,8 @@ const NO_ACCESS_TOKEN: &str = "The sign-in response did not contain an access to
 const ACCOUNT_CODE: i64 = -32001;
 
 const ROOT: &str = "root";
+/// The saved mixes and radios, on v2.
+const MIXES_PATH: &str = "favorites/mixes";
 const CHECKING: &str = "a check in progress";
 const WORKING: &str = "a generation in progress";
 
@@ -133,9 +138,12 @@ pub trait Remote: Send + Sync {
     fn favorites(&self, kind: &str, offset: i64, limit: i64, deadline: Instant) -> Result<SourcePage>;
     /// A page of one playlist folder, by name: `folder` is "root" or a folder uuid.
     fn folder(&self, folder: &str, offset: i64, limit: i64, deadline: Instant) -> Result<SourcePage>;
+    /// A page of saved mixes and radios, newest first: `cursor` is the
+    /// `next` of the page before, and `None` asks for the first page.
     fn mixes(&self, cursor: Option<&str>, deadline: Instant) -> Result<SourcePage>;
     /// The total and the newest id of a source, from a one-entry read. A
-    /// favorites list that does not say its total answers -1.
+    /// favorites list that does not say its total answers -1. The saved
+    /// mixes answer a count and a fingerprint of their first page instead.
     fn mark(&self, source: Source, deadline: Instant) -> Result<(i64, String)>;
     /// The cover of an artist's first album, as a picture for the artist.
     fn artist_cover(&self, artist: &str, deadline: Instant) -> Result<Option<String>>;
@@ -180,6 +188,36 @@ fn listing(page: &Value) -> SourcePage {
     }
 }
 
+/// The query of a read of the saved mixes, newest first. The listing pages
+/// by cursor: the first page sends none, each later one the cursor the page
+/// before it gave.
+fn mixes_params(cursor: Option<&str>, limit: i64) -> Value {
+    let mut params = json!({"limit": limit, "order": "DATE", "orderDirection": "DESC"});
+    if let Some(cursor) = cursor.filter(|cursor| !cursor.is_empty()) {
+        params["cursor"] = json!(cursor);
+    }
+    params
+}
+
+/// The mark of the saved mixes, from their first page. The listing says no
+/// total, so the count is what came back, and the newest is a fingerprint of
+/// each mix on the page, in order: its id, when it was saved and when Tidal
+/// last updated it. A mix saved or removed among the first page, saved again,
+/// or refreshed by Tidal (with new picture links) moves the mark.
+fn mixes_mark(page: &Value) -> (i64, String) {
+    let items = list_at(page, "items");
+    if items.is_empty() {
+        return (0, String::new());
+    }
+    let entries: Vec<Value> = items
+        .iter()
+        .map(unbox)
+        .map(|mix| json!([ident(mix), text(at(mix, "dateAdded")), text(at(mix, "updated"))]))
+        .collect();
+    let fingerprint = sha256_hex(&Value::Array(entries).to_string())[..24].to_string();
+    (items.len() as i64, fingerprint)
+}
+
 impl Remote for TidalRemote {
     fn ready(&self) -> Result<()> {
         self.client.token().map(drop)
@@ -196,9 +234,8 @@ impl Remote for TidalRemote {
         Ok(listing(&self.get(FOLDERS_PATH, &params, true, deadline)?))
     }
 
-    fn mixes(&self, _cursor: Option<&str>, _deadline: Instant) -> Result<SourcePage> {
-        // Saved mixes come with their own listing; until then there are none.
-        Ok(SourcePage::default())
+    fn mixes(&self, cursor: Option<&str>, deadline: Instant) -> Result<SourcePage> {
+        Ok(listing(&self.get(MIXES_PATH, &mixes_params(cursor, MIXES_PAGE), true, deadline)?))
     }
 
     fn mark(&self, source: Source, deadline: Instant) -> Result<(i64, String)> {
@@ -223,7 +260,7 @@ impl Remote for TidalRemote {
                 }
                 Ok((int_at(&page, "totalNumberOfItems", -1), newest))
             }
-            Source::Mixes => Ok((0, String::new())),
+            Source::Mixes => Ok(mixes_mark(&self.get(MIXES_PATH, &mixes_params(None, MIXES_PAGE), true, deadline)?)),
         }
     }
 
@@ -1911,6 +1948,101 @@ mod tests {
         assert_eq!(store.status().unwrap().items, 450 + 120 + 900);
     }
 
+    /// A saved mix as `v2/favorites/mixes` lists it (the ledger's M1 shape,
+    /// after tidalapi's MixV2): the mix itself, not wrapped in an entry.
+    fn saved_mix(id: &str, mix_type: &str, added: &str) -> Value {
+        let image = |width: i64| json!({"url": format!("https://images.tidal.com/0/{id}/{width}.jpg"), "width": width,
+            "height": width});
+        json!({"id": id, "mixType": mix_type, "dateAdded": added, "title": format!("Mix {id}"),
+            "subTitle": "Artist One, Artist Two",
+            "images": {"SMALL": image(320), "MEDIUM": image(640), "LARGE": image(1500)},
+            "detailImages": {"SMALL": image(320), "MEDIUM": image(640), "LARGE": image(1500)},
+            "titleTextInfo": {"text": format!("Mix {id}"), "color": "#FFFFFF"},
+            "subTitleTextInfo": {"text": "Artist One, Artist Two", "color": "#FFFFFF"},
+            "updated": "2026-12-01T12:30:00.000+0000"})
+    }
+
+    #[test]
+    fn saved_mixes_are_read_by_cursor_newest_first() {
+        let ordered = json!({"limit": MIXES_PAGE, "order": "DATE", "orderDirection": "DESC"});
+        assert_eq!(mixes_params(None, MIXES_PAGE), ordered, "the first page sends no cursor");
+        assert_eq!(mixes_params(Some(""), MIXES_PAGE), ordered, "an empty cursor is no cursor");
+        let mut next = ordered.clone();
+        next["cursor"] = json!("c2");
+        assert_eq!(mixes_params(Some("c2"), MIXES_PAGE), next);
+        assert_eq!(mixes_params(None, 1)["limit"], 1);
+
+        let page = listing(&json!({"items": [saved_mix("001abc", "TRACK_MIX", ADDED),
+            saved_mix("002def", "DISCOVERY_MIX", ADDED)], "cursor": "c2"}));
+        assert_eq!(page.items.len(), 2);
+        assert_eq!((page.total, page.next.as_deref()), (None, Some("c2")), "no total, the next page by cursor");
+        let last = listing(&json!({"items": [], "cursor": null}));
+        assert!(last.items.is_empty() && last.total.is_none() && last.next.is_none(), "{last:?}");
+    }
+
+    #[test]
+    fn the_mixes_mark_follows_the_first_page_of_saved_mixes() {
+        let mark = |mixes: &[Value]| mixes_mark(&json!({"items": mixes, "cursor": null}));
+        assert_eq!(mark(&[]), (0, String::new()), "no saved mixes");
+        assert_eq!(mixes_mark(&json!({})), (0, String::new()), "an empty answer marks nothing");
+        let saved: Vec<Value> = ["001abc", "002def", "003ghi"].iter().map(|id| saved_mix(id, "DAILY_MIX", ADDED)).collect();
+        let (count, fingerprint) = mark(&saved);
+        assert_eq!(count, 3);
+        assert_eq!(fingerprint.len(), 24);
+        assert!(fingerprint.bytes().all(|byte| byte.is_ascii_hexdigit()), "{fingerprint}");
+        assert_eq!(mark(&saved), (count, fingerprint.clone()), "the same page gives the same mark");
+
+        let removed = [saved[0].clone(), saved[2].clone()];
+        assert_eq!(mark(&removed).0, 2);
+        assert_ne!(mark(&removed).1, fingerprint, "removing one of three moves the mark");
+        let swapped = [saved[0].clone(), saved_mix("004jkl", "DAILY_MIX", ADDED), saved[2].clone()];
+        assert_eq!(mark(&swapped).0, 3);
+        assert_ne!(mark(&swapped).1, fingerprint, "one removed and one saved moves it at the same count");
+        let reordered = [saved[1].clone(), saved[0].clone(), saved[2].clone()];
+        assert_ne!(mark(&reordered).1, fingerprint, "the order is part of the mark");
+
+        let mut updated = saved.clone();
+        updated[2]["updated"] = json!("2026-12-08T06:00:00.000+0000");
+        assert_eq!(mark(&updated).0, 3);
+        assert_ne!(mark(&updated).1, fingerprint, "a mix Tidal updated moves the mark");
+        let mut again = saved.clone();
+        again[0]["dateAdded"] = json!("2026-12-02T08:00:00.000+0000");
+        assert_ne!(mark(&again).1, fingerprint, "a mix saved again moves the mark");
+        let mut renamed = saved.clone();
+        renamed[1]["title"] = json!("Another title");
+        assert_eq!(mark(&renamed), (count, fingerprint), "only the id and the dates make the mark");
+    }
+
+    #[test]
+    fn a_round_lists_saved_mixes_and_radios() {
+        let (_folder, store) = open();
+        let mut fake = library();
+        let types = ["TRACK_MIX", "ARTIST_MIX", "DISCOVERY_MIX", "DAILY_MIX", "HISTORY_MONTHLY_MIX", "NEW_RELEASE_MIX"];
+        fake.mixes = (0..24).map(|n| saved_mix(&format!("{n:04x}abc"), types[n % types.len()], ADDED)).collect();
+        let remote = FakeRemote::new(fake);
+        let mut progress = Progress::default();
+        let last = sync(&remote, &store, &mut progress, NOW).pop().unwrap();
+        assert!(last.error.is_none() && !last.updating, "{last:?}");
+        let calls = remote.calls();
+        assert_eq!(times(&calls, "mixes:"), 1);
+        assert_eq!(times(&calls, "mixes:10"), 1);
+        assert_eq!(times(&calls, "mixes:20"), 1);
+        assert_eq!(rows_of(&store, Source::Mixes), 24);
+        assert_eq!(store.status().unwrap().items, LIBRARY_ROWS - 30 + 24);
+        let kind = |value: &str| Filters { mix_kind: value.into(), ..Filters::default() };
+        assert_eq!(count(&store, View::Mixes, &kind("radio"), Order::Added), 8, "track and artist radios");
+        assert_eq!(count(&store, View::Mixes, &kind("mix"), Order::Added), 16);
+        assert!(lists(&store, View::Mixes, "mix:0000abc"));
+        assert_eq!(rows_of(&store, Source::Playlists), 60, "a saved mix is not a playlist of the collection");
+        let page = store.query(View::Mixes, &Filters::default(), Order::Added, None, 100).unwrap();
+        let card = page.items.iter().find(|item| item["ref"] == "mix:0000abc").expect("the saved mix is listed");
+        assert_eq!(card["kind"], "playlist");
+        assert_eq!(card["title"], "Mix 0000abc");
+        assert_eq!(card["subtitle"], "Artist One, Artist Two");
+        assert_eq!(card["image"], "https://images.tidal.com/0/0000abc/640.jpg");
+        assert_eq!(card["added_at"], crate::library::rows::millis(&json!(ADDED)) / 1000);
+    }
+
     #[test]
     fn a_limited_step_waits_and_publishes_nothing() {
         let (_folder, store) = open();
@@ -2384,7 +2516,7 @@ mod tests {
     #[test]
     fn transient_classes_hold_the_round_in_every_phase() {
         let phases = ["mark:tracks".to_string(), "favorites:tracks:500".to_string(), format!("folder:{ROOT}:0"),
-            format!("folder:{}:50", uuid(1)), "mixes:10".to_string()];
+            format!("folder:{}:50", uuid(1)), "mark:mixes".to_string(), "mixes:10".to_string()];
         for (name, interruption) in holding() {
             for phase in &phases {
                 let case = format!("{name} at {phase}");
@@ -2411,7 +2543,7 @@ mod tests {
         let refusals = [("403", refused()), ("400", failure(400, "Tidal could not complete the request.")),
             ("redirect", redirect()), ("unreadable", unreadable())];
         let phases = [("mark:tracks", Source::Tracks), ("favorites:tracks:500", Source::Tracks),
-            ("folder:root:0", Source::Playlists), ("mixes:10", Source::Mixes)];
+            ("folder:root:0", Source::Playlists), ("mark:mixes", Source::Mixes), ("mixes:10", Source::Mixes)];
         for (name, refusal) in &refusals {
             for (phase, source) in phases {
                 let case = format!("{name} at {phase}");
