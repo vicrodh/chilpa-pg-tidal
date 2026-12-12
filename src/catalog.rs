@@ -30,6 +30,8 @@ pub struct Catalog {
     locale: Mutex<String>,
     /// Whether the host draws a page's linked pages on a line under its tabs.
     subtabs: std::sync::atomic::AtomicBool,
+    /// Whether the host opens the plugin's own collection pages and sidebar tree.
+    collections: std::sync::atomic::AtomicBool,
 }
 
 /// Cache name of the Library playlists snapshot. It carries "my-collection"
@@ -47,7 +49,8 @@ fn values(rows: &Value) -> Vec<Value> {
 
 impl Catalog {
     pub fn new(client: Arc<Client>, cache: Arc<Cache>, credits: Option<Arc<Credits>>) -> Catalog {
-        Catalog { client, cache, credits, locale: Mutex::new("en_US".into()), subtabs: Default::default() }
+        Catalog { client, cache, credits, locale: Mutex::new("en_US".into()), subtabs: Default::default(),
+            collections: Default::default() }
     }
 
     pub fn set_locale(&self, locale: &str) {
@@ -60,6 +63,14 @@ impl Catalog {
 
     fn subtabs(&self) -> bool {
         self.subtabs.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn set_collections(&self, on: bool) {
+        self.collections.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn collections(&self) -> bool {
+        self.collections.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Gives a page's linked pages their own line when the host has one;

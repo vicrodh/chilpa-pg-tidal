@@ -1,4 +1,615 @@
+//! The account's collection as the host's collection pages: a sidebar tree of
+//! six views, each answered from the local copy, which one budgeted sync step
+//! per page request keeps current.
+
 pub mod rows;
 pub mod selection;
 pub mod store;
 pub mod sync;
+
+use crate::client::Client;
+use crate::i18n::tr;
+use crate::state::{Failure, Result};
+use rows::{source_of, Source};
+use selection::{filter_controls, order_options, title, Filters, Selection, View};
+use serde_json::{json, Value};
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use store::{Store, STALE_CURSOR};
+use sync::{advance, Progress, Remote, StepReport, TidalRemote};
+
+/// Rows per page when the host does not ask for fewer.
+const MAX_PAGE: u64 = 100;
+/// The JSON-RPC code of a page asked with a cursor of a replaced copy.
+const STALE_CODE: i64 = -32010;
+/// The shortest wait the host is asked for while the copy updates.
+const MIN_REFRESH_MS: u64 = 250;
+/// What `Client::send` fails with when no answer came back.
+const UNREACHED: &str = "Tidal could not be reached. Try again.";
+
+/// The views in the order the sidebar lists them, with their icons.
+const VIEWS: [(View, &str); 6] = [
+    (View::All, "stack2"),
+    (View::Profiles, "user"),
+    (View::Albums, "disc"),
+    (View::Tracks, "music"),
+    (View::Playlists, "playlist"),
+    (View::Mixes, "broadcast"),
+];
+
+/// One account's copy and where its sync stands.
+struct AccountCopy {
+    store: Store,
+    remote: Arc<dyn Remote>,
+    /// Held for each sync step; a request that finds it taken does not wait.
+    progress: Mutex<Progress>,
+    /// Sources the account's own actions changed; the next step takes them.
+    dirty: Mutex<BTreeSet<Source>>,
+    /// The last step's report, for answers given while another step runs.
+    last: Mutex<StepReport>,
+}
+
+pub struct Library {
+    data: PathBuf,
+    client: Arc<Client>,
+    /// The reads every account's sync makes; `None` reads Tidal as each account.
+    remote: Option<Arc<dyn Remote>>,
+    copies: Mutex<HashMap<String, Arc<AccountCopy>>>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Whether no answer came back: a send that failed or timed out.
+fn unreached(failure: &Failure) -> bool {
+    failure.status.is_none() && (failure.outcome == Some("timeout") || failure.message == UNREACHED)
+}
+
+/// The answer to a cursor of a copy that was replaced: the same selection
+/// from its first page.
+fn stale(mut selection: Selection) -> Failure {
+    selection.cursor = None;
+    selection.generation = None;
+    let mut failure = Failure::new(STALE_CURSOR).code(STALE_CODE);
+    failure.data = Some(json!({"stale_cursor": true, "restart_ref": selection.reference()}));
+    failure
+}
+
+/// The filters as the host shows them: an empty choice reads "all".
+fn presented(filters: &Filters) -> Value {
+    let choice = |value: &str| if value.is_empty() { "all".to_string() } else { value.to_string() };
+    json!({"text": filters.text, "hires": filters.hires, "explicit": filters.explicit,
+        "owner": choice(&filters.owner), "folder": choice(&filters.folder), "mix_kind": choice(&filters.mix_kind)})
+}
+
+impl Library {
+    /// A library whose syncs read Tidal with the signed-in account's token.
+    pub fn new(data: &Path, client: Arc<Client>) -> Library {
+        Library { data: data.to_path_buf(), client, remote: None, copies: Mutex::new(HashMap::new()) }
+    }
+
+    /// A library whose syncs read `remote`, whatever the account.
+    pub fn with_remote(data: &Path, client: Arc<Client>, remote: Arc<dyn Remote>) -> Library {
+        Library { data: data.to_path_buf(), client, remote: Some(remote), copies: Mutex::new(HashMap::new()) }
+    }
+
+    /// The sidebar tree: Library, with one child per view.
+    pub fn navigation(locale: &str) -> Value {
+        let children: Vec<Value> = VIEWS
+            .iter()
+            .map(|(view, icon)| {
+                json!({"id": view.id(), "title": title(*view, locale), "icon": icon,
+                    "ref": format!("library:{}", view.id()), "layout": "collection"})
+            })
+            .collect();
+        json!([{"id": "library", "title": tr(locale, "Library"), "icon": "columns3", "ref": "library:all",
+            "layout": "collection", "children": children}])
+    }
+
+    /// One page of a view, from the signed-in account's copy, after one step
+    /// of its sync. A cursor of a copy that was replaced since answers -32010
+    /// with the reference that restarts the selection.
+    pub fn page(&self, params: &Value, locale: &str) -> Result<Value> {
+        let mut selection = Selection::read(params)?;
+        let limit = params["limit"].as_u64().unwrap_or(MAX_PAGE).clamp(1, MAX_PAGE) as usize;
+        let user = self.client.user();
+        if user.is_empty() {
+            return Err(Failure::new("Sign in to Tidal first.").code(-32001).outcome("no token"));
+        }
+        let copy = self.copy(&user)?;
+        let force = params["refresh"] == true && selection.cursor.is_none();
+        let report = self.step(&copy, &user, force);
+        let view = selection.view;
+        let page = match copy.store.query(view, &selection.filters, selection.order, selection.cursor.as_deref(), limit) {
+            Ok(page) => page,
+            Err(failure) if failure.message == STALE_CURSOR => return Err(stale(selection)),
+            Err(failure) => return Err(failure),
+        };
+        let status = page.status.clone();
+        if selection.generation.is_some_and(|generation| generation != status.generation) {
+            return Err(stale(selection));
+        }
+        let folders = if view == View::Playlists { copy.store.folders().unwrap_or_default() } else { Vec::new() };
+        let filters = presented(&selection.filters);
+        let order = selection.order.value();
+        let next = match page.next {
+            Some(cursor) => {
+                selection.cursor = Some(cursor);
+                selection.generation = Some(status.generation);
+                json!(selection.reference())
+            }
+            None => Value::Null,
+        };
+        let tabs: Vec<Value> = VIEWS
+            .iter()
+            .map(|(tab, _)| {
+                json!({"title": title(*tab, locale), "ref": format!("library:{}", tab.id()), "active": *tab == view})
+            })
+            .collect();
+        let mut reply = json!({
+            "title": title(view, locale),
+            "library": true,
+            "view": view.id(),
+            "layout": "collection",
+            "query_ref": format!("library:{}", view.id()),
+            "kinds": view.kinds(),
+            "tabs": tabs,
+            "show_tabs": view == View::All,
+            "items": page.items,
+            "next": next,
+            "has_more": page.has_more,
+            "revision": format!("{}:{}", status.generation, status.revision),
+            "loading": status.generation == 0,
+            "updating": report.updating,
+            "sync_loaded": report.loaded,
+            "error": report.error,
+            "offline": report.offline,
+            "retry_after_ms": report.retry_after_ms,
+            "filters": filters,
+            "filter_controls": filter_controls(view, locale, &folders),
+            "order_options": order_options(view, locale),
+            "order": order,
+            "actions": {"favorite": true},
+            "playlist_edit": view == View::Playlists,
+        });
+        if report.updating {
+            reply["refresh_after_ms"] = json!(report.retry_after_ms.unwrap_or(0).max(MIN_REFRESH_MS));
+        }
+        Ok(reply)
+    }
+
+    /// Marks a source of the signed-in account's copy to download again at
+    /// the next step.
+    pub fn changed(&self, source: Source) {
+        if let Some(copy) = self.existing() {
+            lock(&copy.dirty).insert(source);
+        }
+    }
+
+    /// Takes an entry the account no longer keeps out of its copy at once.
+    pub fn removed(&self, reference: &str) {
+        let Some(copy) = self.existing() else { return };
+        if copy.store.remove(reference).is_err() {
+            // Not taken out now, it goes with the next download of its source.
+            if let Some(source) = source_of(reference) {
+                lock(&copy.dirty).insert(source);
+            }
+        }
+    }
+
+    /// Closes an account's copy and deletes its file.
+    pub fn forget(&self, user: &str) {
+        if user.is_empty() {
+            return;
+        }
+        let closed = lock(&self.copies).remove(user);
+        drop(closed);
+        if let Err(error) = store::delete_account(&self.data, user) {
+            eprintln!("The library copy of a signed-out account could not be deleted: {error}");
+        }
+    }
+
+    /// The copy of `user`'s collection, opened on first use. There is one
+    /// `Store` per account: the map's lock covers the open.
+    fn copy(&self, user: &str) -> Result<Arc<AccountCopy>> {
+        let mut copies = lock(&self.copies);
+        if let Some(found) = copies.get(user) {
+            return Ok(found.clone());
+        }
+        let store = Store::open(&self.data, user)?;
+        let remote = match &self.remote {
+            Some(remote) => remote.clone(),
+            None => Arc::new(TidalRemote::new(self.client.clone(), user)) as Arc<dyn Remote>,
+        };
+        let found = Arc::new(AccountCopy {
+            store,
+            remote,
+            progress: Mutex::new(Progress::default()),
+            dirty: Mutex::new(BTreeSet::new()),
+            last: Mutex::new(StepReport::default()),
+        });
+        copies.insert(user.to_string(), found.clone());
+        Ok(found)
+    }
+
+    /// The signed-in account's copy when it is open or on disk. A change
+    /// never creates a copy: the first page of a new one downloads everything.
+    fn existing(&self) -> Option<Arc<AccountCopy>> {
+        let user = self.client.user();
+        if user.is_empty() {
+            return None;
+        }
+        let open = lock(&self.copies).contains_key(&user);
+        if !open && !self.data.join("library").join(format!("{user}.sqlite")).is_file() {
+            return None;
+        }
+        self.copy(&user).ok()
+    }
+
+    /// One sync step, when no other request is running one. The token is
+    /// checked first, refreshing it if it is about to expire; when that fails
+    /// the copy is served as it is, with the failure.
+    fn step(&self, copy: &AccountCopy, user: &str, force: bool) -> StepReport {
+        let mut progress = match copy.progress.try_lock() {
+            Ok(progress) => progress,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                let mut report = lock(&copy.last).clone();
+                report.updating = true;
+                return report;
+            }
+        };
+        let dirty = std::mem::take(&mut *lock(&copy.dirty));
+        for source in dirty {
+            progress.dirty(source);
+        }
+        let report = match self.client.token() {
+            Ok(_) => advance(&*copy.remote, &copy.store, &mut progress, user, crate::client::now() as i64, force),
+            Err(failure) => StepReport {
+                updating: false,
+                loaded: lock(&copy.last).loaded,
+                retry_after_ms: None,
+                offline: unreached(&failure),
+                error: Some(failure.message),
+            },
+        };
+        *lock(&copy.last) = report.clone();
+        report
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::items::{ident, unbox};
+    use crate::library::selection::orders;
+    use crate::library::sync::SourcePage;
+    use std::time::Instant;
+    use tempfile::TempDir;
+
+    const ADDED: &str = "2026-11-18T13:08:16.380+0000";
+    const ACCOUNT: &str = r#"{"user_id":"7","access_token":"t","expires":9e12,"country":"US"}"#;
+
+    /// A Tidal collection in memory; offline, every read fails unanswered.
+    #[derive(Default)]
+    struct Fake {
+        albums: Vec<Value>,
+        artists: Vec<Value>,
+        tracks: Vec<Value>,
+        playlists: Vec<Value>,
+        mixes: Vec<Value>,
+        offline: bool,
+    }
+
+    struct FakeRemote(Mutex<Fake>);
+
+    impl FakeRemote {
+        fn answer(&self) -> Result<MutexGuard<'_, Fake>> {
+            let fake = self.0.lock().unwrap();
+            if fake.offline {
+                return Err(Failure::new(UNREACHED));
+            }
+            Ok(fake)
+        }
+
+        fn set_offline(&self) {
+            self.0.lock().unwrap().offline = true;
+        }
+    }
+
+    fn slice(items: &[Value], offset: i64, limit: i64) -> SourcePage {
+        let start = (offset.max(0) as usize).min(items.len());
+        let end = start.saturating_add(limit.max(0) as usize).min(items.len());
+        SourcePage { items: items[start..end].to_vec(), total: Some(items.len() as i64), next: None }
+    }
+
+    fn newest(items: &[Value]) -> String {
+        items.first().map(|entry| ident(unbox(entry))).unwrap_or_default()
+    }
+
+    impl Remote for FakeRemote {
+        fn favorites(&self, kind: &str, offset: i64, limit: i64, _deadline: Instant) -> Result<SourcePage> {
+            let fake = self.answer()?;
+            let items = match kind {
+                "albums" => &fake.albums,
+                "artists" => &fake.artists,
+                _ => &fake.tracks,
+            };
+            Ok(slice(items, offset, limit))
+        }
+
+        fn folder(&self, folder: &str, offset: i64, limit: i64, _deadline: Instant) -> Result<SourcePage> {
+            let fake = self.answer()?;
+            let items: &[Value] = if folder == "root" { &fake.playlists } else { &[] };
+            Ok(slice(items, offset, limit))
+        }
+
+        fn mixes(&self, _cursor: Option<&str>, _deadline: Instant) -> Result<SourcePage> {
+            let fake = self.answer()?;
+            Ok(SourcePage { items: fake.mixes.clone(), total: None, next: None })
+        }
+
+        fn mark(&self, source: Source, _deadline: Instant) -> Result<(i64, String)> {
+            let fake = self.answer()?;
+            let items = match source {
+                Source::Albums => &fake.albums,
+                Source::Artists => &fake.artists,
+                Source::Tracks => &fake.tracks,
+                Source::Playlists => &fake.playlists,
+                Source::Mixes => &fake.mixes,
+            };
+            Ok((items.len() as i64, newest(items)))
+        }
+
+        fn artist_cover(&self, _artist: &str, _deadline: Instant) -> Result<Option<String>> {
+            self.answer().map(|_| None)
+        }
+    }
+
+    fn album(n: usize) -> Value {
+        json!({"created": ADDED, "item": {"id": n, "title": format!("Album {n}"), "cover": "ab-cd",
+            "artist": {"id": 3, "name": "Artist"}}})
+    }
+
+    fn artist(n: usize) -> Value {
+        json!({"created": ADDED, "item": {"id": 100 + n, "name": format!("Artist {n}"), "picture": "aa-bb"}})
+    }
+
+    fn track(n: usize) -> Value {
+        json!({"created": ADDED, "item": {"id": 200 + n, "title": format!("Track {n}"), "duration": 200,
+            "artist": {"id": 3, "name": "Artist"}, "album": {"id": 4, "title": "Record", "cover": "ab-cd"}}})
+    }
+
+    fn playlist(n: usize) -> Value {
+        json!({"addedAt": "2026-10-01T09:00:00Z", "lastModifiedAt": "2026-12-01T12:30:00.000+0000",
+            "itemType": "PLAYLIST", "name": format!("Playlist {n}"), "parent": null, "trn": format!("trn:playlist:pl-{n}"),
+            "data": {"uuid": format!("pl-{n}"), "title": format!("Playlist {n}"), "creator": {"id": 7}, "type": "USER"}})
+    }
+
+    fn mix(n: usize) -> Value {
+        json!({"id": format!("mx{n:03}"), "mixType": "DISCOVERY_MIX", "title": format!("Mix {n}"), "dateAdded": ADDED})
+    }
+
+    /// Six albums, three artists, four tracks, three playlists and two mixes.
+    fn collection() -> Fake {
+        Fake {
+            albums: (1..=6).map(album).collect(),
+            artists: (1..=3).map(artist).collect(),
+            tracks: (1..=4).map(track).collect(),
+            playlists: (1..=3).map(playlist).collect(),
+            mixes: (1..=2).map(mix).collect(),
+            offline: false,
+        }
+    }
+
+    struct Setup {
+        folder: TempDir,
+        client: Arc<Client>,
+        remote: Arc<FakeRemote>,
+        library: Library,
+    }
+
+    fn setup(fake: Fake) -> Setup {
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::write(folder.path().join("account.json"), ACCOUNT).unwrap();
+        let client = Arc::new(Client::new(folder.path()));
+        let remote = Arc::new(FakeRemote(Mutex::new(fake)));
+        let library = Library::with_remote(folder.path(), client.clone(), remote.clone());
+        Setup { folder, client, remote, library }
+    }
+
+    fn page(library: &Library, params: Value) -> Value {
+        library.page(&params, "en").unwrap_or_else(|failure| panic!("{params} failed: {}", failure.message))
+    }
+
+    /// Asks for pages until the copy stops updating; the last answer.
+    fn publish(library: &Library) -> Value {
+        for _ in 0..20 {
+            let answer = page(library, json!({"ref": "library:all"}));
+            if answer["updating"] == false {
+                return answer;
+            }
+        }
+        panic!("the copy never stopped updating");
+    }
+
+    fn refs(answer: &Value) -> Vec<String> {
+        answer["items"].as_array().unwrap().iter().map(|item| item["ref"].as_str().unwrap().to_string()).collect()
+    }
+
+    /// The generation and revision of an answer's `revision`.
+    fn revision(answer: &Value) -> (i64, i64) {
+        let text = answer["revision"].as_str().unwrap();
+        let (generation, revision) = text.split_once(':').unwrap();
+        (generation.parse().unwrap(), revision.parse().unwrap())
+    }
+
+    #[test]
+    fn the_tree_has_library_and_six_children_in_order() {
+        let tree = Library::navigation("en");
+        let nodes = tree.as_array().unwrap();
+        assert_eq!(nodes.len(), 1);
+        let library = &nodes[0];
+        assert_eq!(library["id"], "library");
+        assert_eq!(library["title"], "Library");
+        assert_eq!(library["icon"], "columns3");
+        assert_eq!(library["ref"], "library:all");
+        assert_eq!(library["layout"], "collection");
+        let children = library["children"].as_array().unwrap();
+        let ids: Vec<&str> = children.iter().map(|child| child["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["all", "profiles", "albums", "tracks", "playlists", "mixes"]);
+        let icons: Vec<&str> = children.iter().map(|child| child["icon"].as_str().unwrap()).collect();
+        assert_eq!(icons, ["stack2", "user", "disc", "music", "playlist", "broadcast"]);
+        for child in children {
+            assert_eq!(child["layout"], "collection", "{child}");
+            assert_eq!(child["ref"], format!("library:{}", child["id"].as_str().unwrap()));
+            assert!(!child["title"].as_str().unwrap().is_empty());
+        }
+        assert_eq!(children[5]["title"], "Mixes & Radios");
+    }
+
+    #[test]
+    fn each_view_answers_the_collection_contract() {
+        let setup = setup(collection());
+        publish(&setup.library);
+        for (view, _) in VIEWS {
+            let id = view.id();
+            let answer = page(&setup.library, json!({"ref": format!("library:{id}")}));
+            assert_eq!(answer["title"], title(view, "en"), "{id}");
+            assert_eq!(answer["library"], true, "{id}");
+            assert_eq!(answer["view"], id);
+            assert_eq!(answer["layout"], "collection", "{id}");
+            assert_eq!(answer["query_ref"], format!("library:{id}"));
+            assert_eq!(answer["kinds"], json!(view.kinds()), "{id}");
+            let tabs = answer["tabs"].as_array().unwrap();
+            assert_eq!(tabs.len(), 6, "{id}");
+            let active: Vec<&Value> = tabs.iter().filter(|tab| tab["active"] == true).collect();
+            assert_eq!(active.len(), 1, "{id}");
+            assert_eq!(active[0]["ref"], format!("library:{id}"));
+            assert_eq!(answer["show_tabs"], view == View::All, "{id}");
+            assert!(!answer["items"].as_array().unwrap().is_empty(), "{id} lists its rows");
+            assert!(answer["next"].is_null(), "{id} fits one page");
+            assert_eq!(answer["has_more"], false, "{id}");
+            assert_eq!(revision(&answer).0, 1, "{id}");
+            assert_eq!(answer["loading"], false, "{id}");
+            assert_eq!(answer["updating"], false, "{id}");
+            assert!(answer["sync_loaded"].is_u64(), "{id}");
+            assert!(answer.get("refresh_after_ms").is_none(), "{id} is not updating");
+            assert!(answer["error"].is_null(), "{id}");
+            assert_eq!(answer["offline"], false, "{id}");
+            assert!(answer["retry_after_ms"].is_null(), "{id}");
+            for choice in ["owner", "folder", "mix_kind"] {
+                assert_eq!(answer["filters"][choice], "all", "{id} {choice}");
+            }
+            assert_eq!(answer["filter_controls"], json!(filter_controls(view, "en", &[])), "{id}");
+            assert_eq!(answer["order_options"], json!(order_options(view, "en")), "{id}");
+            assert_eq!(answer["order"], orders(view)[0].value(), "{id}");
+            assert_eq!(answer["actions"], json!({"favorite": true}), "{id}");
+            assert_eq!(answer["playlist_edit"], view == View::Playlists, "{id}");
+        }
+        let kinds = |id: &str| page(&setup.library, json!({"ref": format!("library:{id}")}))["kinds"].clone();
+        assert_eq!(kinds("all"), json!(["album", "track", "artist", "playlist"]));
+        assert_eq!(kinds("profiles"), json!(["artist"]));
+        assert_eq!(kinds("mixes"), json!(["playlist"]));
+        let mut tracks = refs(&page(&setup.library, json!({"ref": "library:tracks"})));
+        tracks.sort();
+        assert_eq!(tracks, ["track:201", "track:202", "track:203", "track:204"]);
+    }
+
+    #[test]
+    fn a_stale_cursor_answers_restart() {
+        let setup = setup(collection());
+        publish(&setup.library);
+        let first = page(&setup.library, json!({"ref": "library:albums", "limit": 2}));
+        assert_eq!(first["has_more"], true);
+        let next = first["next"].as_str().unwrap().to_string();
+        let second = page(&setup.library, json!({"ref": next, "limit": 2}));
+        assert_eq!(second["items"].as_array().unwrap().len(), 2, "the cursor continues the same copy");
+        setup.library.changed(Source::Albums);
+        let republished = publish(&setup.library);
+        assert_eq!(revision(&republished).0, 2, "the changed source was downloaded into a new copy");
+        let failure = setup.library.page(&json!({"ref": next, "limit": 2}), "en").err().expect("the cursor is stale");
+        assert_eq!(failure.code, -32010);
+        let data = failure.data.expect("the failure says where to restart");
+        assert_eq!(data["restart_ref"], Selection::link(View::Albums));
+        let restarted = page(&setup.library, json!({"ref": data["restart_ref"], "limit": 2}));
+        assert_eq!(restarted["items"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn an_unfavorited_album_leaves_its_view_at_once() {
+        let setup = setup(collection());
+        publish(&setup.library);
+        let before = page(&setup.library, json!({"ref": "library:albums"}));
+        assert!(refs(&before).contains(&"album:5".to_string()));
+        setup.library.removed("album:5");
+        let after = page(&setup.library, json!({"ref": "library:albums"}));
+        assert!(!refs(&after).contains(&"album:5".to_string()), "{after}");
+        assert_eq!(refs(&after).len(), refs(&before).len() - 1);
+        let (generation_before, revision_before) = revision(&before);
+        let (generation_after, revision_after) = revision(&after);
+        assert_eq!(generation_after, generation_before);
+        assert!(revision_after > revision_before, "the revision moves with the removal");
+    }
+
+    #[test]
+    fn another_account_never_sees_the_previous_copy() {
+        let setup = setup(collection());
+        let published = publish(&setup.library);
+        assert!(!refs(&published).is_empty());
+        let copy_of_7 = setup.folder.path().join("library").join("7.sqlite");
+        assert!(copy_of_7.is_file());
+        setup.remote.set_offline();
+        setup.client.session().account = json!({"user_id": "8", "access_token": "t", "expires": 9e12, "country": "US"});
+        let other = page(&setup.library, json!({"ref": "library:all"}));
+        assert!(refs(&other).is_empty(), "account 8 sees none of account 7's rows: {other}");
+        assert_eq!(other["loading"], true);
+        assert!(setup.folder.path().join("library").join("8.sqlite").is_file());
+        setup.library.forget("7");
+        assert!(!copy_of_7.exists(), "forgetting an account deletes its copy");
+        let again = page(&setup.library, json!({"ref": "library:all"}));
+        assert!(refs(&again).is_empty());
+    }
+
+    #[test]
+    fn offline_with_a_copy_serves_it() {
+        let setup = setup(collection());
+        publish(&setup.library);
+        setup.remote.set_offline();
+        setup.library.changed(Source::Albums);
+        let answer = page(&setup.library, json!({"ref": "library:albums"}));
+        assert!(!refs(&answer).is_empty(), "the copy is served: {answer}");
+        assert_eq!(answer["offline"], true, "{answer}");
+        assert_eq!(answer["loading"], false);
+    }
+
+    #[test]
+    fn a_first_sync_reports_loading_and_progress() {
+        let setup = setup(collection());
+        let answer = page(&setup.library, json!({"ref": "library:all"}));
+        assert_eq!(answer["loading"], true, "{answer}");
+        assert_eq!(answer["updating"], true, "{answer}");
+        assert!(answer["sync_loaded"].as_u64().unwrap() > 0, "{answer}");
+        assert!(answer["refresh_after_ms"].as_u64().unwrap() >= 250, "{answer}");
+        assert!(refs(&answer).is_empty(), "nothing is listed before the copy is published");
+    }
+
+    #[test]
+    fn a_signed_out_account_is_asked_to_sign_in() {
+        let setup = setup(collection());
+        setup.client.session().account = json!({});
+        let failure = setup.library.page(&json!({"ref": "library:all"}), "en").err().expect("no account, no copy");
+        assert_eq!(failure.code, -32001);
+        assert!(!setup.folder.path().join("library").exists(), "no copy is created without an account");
+    }
+
+    #[test]
+    fn a_change_never_creates_a_copy() {
+        let setup = setup(collection());
+        setup.library.changed(Source::Albums);
+        setup.library.removed("album:5");
+        assert!(!setup.folder.path().join("library").exists());
+    }
+}
