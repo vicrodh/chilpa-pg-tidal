@@ -783,7 +783,7 @@ pub fn advance(remote: &dyn Remote, store: &Store, progress: &mut Progress, user
     }
     progress.wait = None;
     let mut step =
-        Step { remote, store, user, now, started: Instant::now(), requests: 0, ready: false, wrote: false, pictures };
+        Step { remote, store, user, now, started: start(), requests: 0, ready: false, wrote: false, pictures };
     let result = step.run(progress);
     let at = step.failed_at();
     if let Err(Halt::Fault(verdict, phase)) = result {
@@ -826,15 +826,34 @@ struct Step<'a> {
     pictures: usize,
 }
 
+/// When a step starts. Tests run steps on a clock that only the fake
+/// remote's slow answers move, so a slow machine changes no wait or budget.
+fn start() -> Instant {
+    #[cfg(test)]
+    tests::CLOCK.with(|clock| clock.set(Duration::ZERO));
+    Instant::now()
+}
+
+/// How long the step that started at `started` has run.
+#[cfg(not(test))]
+fn ran(started: Instant) -> Duration {
+    started.elapsed()
+}
+
+#[cfg(test)]
+fn ran(_started: Instant) -> Duration {
+    tests::CLOCK.with(std::cell::Cell::get)
+}
+
 impl Step<'_> {
     fn can_request(&self) -> bool {
-        self.requests < MAX_REQUESTS_PER_STEP && self.started.elapsed() < STEP_BUDGET
+        self.requests < MAX_REQUESTS_PER_STEP && ran(self.started) < STEP_BUDGET
     }
 
     /// When a failure that arrives now happened, in whole seconds: a wait
     /// starts there, not when the step started.
     fn failed_at(&self) -> i64 {
-        self.now + self.started.elapsed().as_secs() as i64
+        self.now + ran(self.started).as_secs() as i64
     }
 
     /// Counts a request about to start and gives its deadline. The step's
@@ -1334,6 +1353,12 @@ mod tests {
     use std::sync::{Mutex, MutexGuard};
     use tempfile::TempDir;
 
+    thread_local! {
+        /// How long the running step has taken: the fake remote's slow
+        /// answers move it, and nothing else does.
+        pub(super) static CLOCK: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
+    }
+
     const USER: &str = "7";
     const NOW: i64 = 1_800_000_000;
     const ADDED: &str = "2026-11-18T13:08:16.380+0000";
@@ -1402,7 +1427,7 @@ mod tests {
         fn answer(&self, call: String) -> Result<MutexGuard<'_, Fake>> {
             let pause = self.lock().slow.as_ref().filter(|(name, _)| *name == call).map(|(_, pause)| *pause);
             if let Some(pause) = pause {
-                std::thread::sleep(pause);
+                CLOCK.with(|clock| clock.set(clock.get() + pause));
             }
             let mut fake = self.lock();
             if let Some(position) = fake.failures.iter().position(|(prefix, _)| call.starts_with(prefix.as_str())) {
@@ -3821,7 +3846,7 @@ mod tests {
             remote.fail("mark:tracks", refused());
             let last = sync(&remote, &store, &mut progress, now).pop().unwrap();
             let wait = (last.retry_after_ms.expect("a wait") / 1000) as i64;
-            if wait >= ERROR_CAP_SECONDS {
+            if wait == ERROR_CAP_SECONDS {
                 break;
             }
             now += wait;
@@ -3839,11 +3864,7 @@ mod tests {
         assert_eq!(times(&calls, "favorites:albums:0"), 1);
         assert_eq!(times(&calls, "favorites:artists:0"), 0, "a change is no refresh: the rest is not downloaded again");
         assert!(lists(&store, View::Albums, "album:1450"), "the new favorite shows up");
-        // A wait counts from when the round failed: the step's time plus the
-        // whole seconds it ran, which a slow runner makes one or two.
-        let cap = ERROR_CAP_SECONDS as u64 * 1000;
-        let wait = reports.last().unwrap().retry_after_ms.expect("the tracks still fail");
-        assert!((cap..=cap + STEP_BUDGET.as_secs() * 1000).contains(&wait), "the tracks still fail: {wait} ms");
+        assert_eq!(reports.last().unwrap().retry_after_ms, Some(ERROR_CAP_SECONDS as u64 * 1000), "the tracks still fail");
 
         // A limit Tidal set is waited for all the same.
         let (_folder, store) = open();
