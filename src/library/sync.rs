@@ -3821,7 +3821,7 @@ mod tests {
             remote.fail("mark:tracks", refused());
             let last = sync(&remote, &store, &mut progress, now).pop().unwrap();
             let wait = (last.retry_after_ms.expect("a wait") / 1000) as i64;
-            if wait == ERROR_CAP_SECONDS {
+            if wait >= ERROR_CAP_SECONDS {
                 break;
             }
             now += wait;
@@ -3839,7 +3839,11 @@ mod tests {
         assert_eq!(times(&calls, "favorites:albums:0"), 1);
         assert_eq!(times(&calls, "favorites:artists:0"), 0, "a change is no refresh: the rest is not downloaded again");
         assert!(lists(&store, View::Albums, "album:1450"), "the new favorite shows up");
-        assert_eq!(reports.last().unwrap().retry_after_ms, Some(ERROR_CAP_SECONDS as u64 * 1000), "the tracks still fail");
+        // A wait counts from when the round failed: the step's time plus the
+        // whole seconds it ran, which a slow runner makes one or two.
+        let cap = ERROR_CAP_SECONDS as u64 * 1000;
+        let wait = reports.last().unwrap().retry_after_ms.expect("the tracks still fail");
+        assert!((cap..=cap + STEP_BUDGET.as_secs() * 1000).contains(&wait), "the tracks still fail: {wait} ms");
 
         // A limit Tidal set is waited for all the same.
         let (_folder, store) = open();
