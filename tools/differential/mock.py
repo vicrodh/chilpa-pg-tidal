@@ -1,17 +1,36 @@
-"""A deterministic fake Tidal for the differential tests.
+"""A deterministic fake Tidal for the differential tests and the real-window test.
 
-Requests arrive as /<original-host>/<original-path>?query, which is how both
-plugins address it in the differential run. Every request is recorded in
-order. Reads answer from a fixed catalog; writes answer the shape the plugin
-expects and change nothing.
+Requests arrive as /<original-host>/<original-path>?query, which is how the
+plugins address it (CHILPA_TIDAL_MOCK). Every request is recorded in order.
+Reads answer from a fixed catalog and from the account's collection: favorite
+albums, artists and tracks, playlists in nested folders, and saved mixes.
+Favorite writes (v1 and the v2 mixes) and the folder removal change that
+collection; each World starts from the same one. Every other write answers
+the shape the plugin expects and changes nothing.
+
+Run alone, it serves until stopped and prints its base address first:
+
+    python3 tools/differential/mock.py [--port N] [--log FILE]
+
+CHILPA_TIDAL_MOCK_PORT is the port when --port is not given (default: a free
+one). CHILPA_TIDAL_MOCK_LIMITED=<prefix>[,<prefix>...] makes every request
+whose path starts with a prefix answer 429 with Retry-After: 2. A prefix is
+the API path (/v2/favorites/mixes) or the path after the host segment
+(/api.tidal.com/v2/favorites/mixes). Default: none.
 """
+import argparse
 import base64
 import ctypes as C
 import ctypes.util
+import hashlib
 import json
+import os
 import pathlib
 import re
+import signal
+import sys
 import threading
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qsl, unquote, urlsplit
 
@@ -22,7 +41,12 @@ USER = 5
 PLAYLIST_MINE = "aaaaaaaa-0000-4000-8000-000000000001"
 PLAYLIST_EDITORIAL = "aaaaaaaa-0000-4000-8000-000000000002"
 PLAYLIST_NEW = "cccccccc-0000-4000-8000-000000000001"
+# The playlist folders: FOLDER holds FOLDER_A1; FOLDER_B sits beside it, and
+# FOLDER_EMPTY is the one a test can delete.
 FOLDER = "bbbbbbbb-0000-4000-8000-000000000001"
+FOLDER_A1 = "bbbbbbbb-0000-4000-8000-000000000002"
+FOLDER_B = "bbbbbbbb-0000-4000-8000-000000000003"
+FOLDER_EMPTY = "bbbbbbbb-0000-4000-8000-000000000004"
 SEGMENT_PATH = "/mediatracks/fixture/"
 
 
@@ -144,10 +168,10 @@ ALBUMS = {
 
 
 def embedded_album(key, full=False):
-    album = ALBUMS[key]
+    value = ALBUMS.get(key) or album(key)
     if full:
-        return dict(album)
-    return {"id": key, "title": album["title"], "cover": album["cover"], "releaseDate": album.get("releaseDate")}
+        return dict(value)
+    return {"id": key, "title": value["title"], "cover": value["cover"], "releaseDate": value.get("releaseDate")}
 
 
 def make_track(key, album, number, title=None, artist=20, **extra):
@@ -186,7 +210,7 @@ def generated_album(key):
 
 
 def album(key):
-    return ALBUMS.get(key) or (generated_album(key) if 500 <= key < 630 else None)
+    return ALBUMS.get(key) or FAVORITE_ALBUMS.get(key) or (generated_album(key) if 500 <= key < 630 else None)
 
 
 PLAYLISTS = {
@@ -208,6 +232,8 @@ def playlist_items(key):
         return entries
     if key == PLAYLIST_EDITORIAL:
         return [{"type": "track", "item": TRACKS[101]}, {"type": "track", "item": TRACKS[111]}]
+    if key in PLAYLIST_TRACKS:
+        return [{"type": "track", "cut": None, "item": TRACKS[track]} for track in PLAYLIST_TRACKS[key]]
     return []
 
 
@@ -217,16 +243,261 @@ MIXES = {"mix1": {"id": "mix1", "title": "My Mix 1", "subTitle": "Main Artist an
          "mix2": {"id": "mix2", "title": "My Mix 2", "mixImages": [{"url": "https://resources.tidal.com/images/mix2/640x640.jpg"}]}}
 
 
-def favorite_entries(kind):
-    if kind == "albums":
-        return [{"created": f"2024-01-{1 + index % 28:02d}T00:00:00.000+0000", "item": generated_album(500 + index)} for index in range(130)]
-    if kind == "tracks":
-        keys = list(range(12000, 12120)) + list(range(13000, 13110))
-        return [{"created": "2024-02-01T00:00:00.000+0000", "item": TRACKS[key]} for key in keys]
-    if kind == "artists":
-        return [{"created": "2024-02-02T12:30:00Z", "item": {"id": 3000 + index, "name": f"Artist {3000 + index}",
-                 "picture": f"a{index}-00-00-00" if index % 2 else None}} for index in range(105)]
-    return []
+# --------------------------------------------------------------- collection --
+# The account's collection, as the Library sync and the playlist folders read
+# it: favorite albums, artists and tracks with the date each was saved,
+# playlists in nested folders, and saved mixes. Every value comes from its
+# index, so every run serves the same collection. A World keeps its own copy
+# of the parts a write changes.
+
+COLLECTION_START = datetime(2023, 1, 15, 9, 0, tzinfo=timezone.utc)
+# The collection's lastModifiedAt before any write.
+COLLECTION_MODIFIED = "2026-11-30T12:00:00.000+0000"
+# A World's first write happens a minute after this, each next one a minute
+# later: newer than anything in the collection.
+WRITES_START = datetime(2026, 12, 1, tzinfo=timezone.utc)
+# Saved mixes per answer, whatever the limit: the listing pages by cursor, so
+# the six saved mixes take two pages even at the limit of 50 the sync asks.
+MIXES_SERVER_PAGE = 4
+
+
+def v1_time(moment):
+    return moment.strftime("%Y-%m-%dT%H:%M:%S.000+0000")
+
+
+def v2_time(moment):
+    return moment.strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+
+def collection_day(days, hours=0):
+    return v1_time(COLLECTION_START + timedelta(days=days, hours=hours))
+
+
+def image_key(prefix, number):
+    """A picture id in Tidal's uuid form, served from resources.tidal.com/images/<its parts>/<size>.jpg."""
+    return f"{prefix}{number:06x}-0000-4000-8000-{number:012x}"
+
+
+ARTIST_NAMES = ["Aurora Vale", "Bastian Kroll", "Cielo Rojo", "Dana Whitlock", "Élodie Marchand", "Fenwick Hollow",
+                "Greta Lindqvist", "Quiet Harbor", "Hiroshi Tanabe", "Inês Duarte", "Jonah Pike", "Kalinda Ross",
+                "Lumen Choir", "Mateo Ibáñez", "Nadia Okafor", "Oskar Brandt", "Paloma Ríos", "Rafael Lindo",
+                "Saffron Tide", "Nobody Twice", "Tomás Herrera", "Ulla Berg", "Velvet Static", "Wren Adair",
+                "Xochitl Mendoza", "Yara Selene", "Zeno Park", "The Low Lanterns", "Ana María Soto", "Björn Ek"]
+# The two favorite artists with "picture": null and no other image field. The
+# first has albums, so the Library finds a cover for it; the second has none.
+ARTIST_WITH_COVER = 3007
+ARTIST_WITHOUT_ALBUMS = 3019
+
+
+def favorite_artists():
+    artists = {}
+    for index, name in enumerate(ARTIST_NAMES):
+        key = 3000 + index
+        pictureless = key in (ARTIST_WITH_COVER, ARTIST_WITHOUT_ALBUMS)
+        artists[key] = {"id": key, "name": name, "picture": None if pictureless else image_key("a7", key),
+                        "url": f"http://www.tidal.com/artist/{key}", "popularity": 20 + index * 7 % 80,
+                        "artistTypes": ["ARTIST", "CONTRIBUTOR"], "artistRoles": [{"categoryId": -1, "category": "Artist"}],
+                        "mixes": {"ARTIST_MIX": f"artmix{key}"}}
+    return artists
+
+
+FAVORITE_ARTISTS = favorite_artists()
+ARTISTS.update(FAVORITE_ARTISTS)
+
+ALBUM_WORDS = (["Amber", "Broken", "Crimson", "Distant", "Electric", "Faded", "Golden", "Hollow", "Iron", "Jade",
+                "Kinetic", "Lunar", "Midnight", "Northern", "Open", "Paper", "Quiet", "Rust", "Silver", "Velvet"],
+               ["Atlas", "Bloom", "Coast", "Dreams", "Echoes", "Fields", "Gardens", "Hours", "Islands", "Lights"])
+# Titles a folded, accent-blind order has to place.
+ALBUM_TITLES = {3: "Éclat", 11: "zero hour", 42: "1999 Nights", 77: "Ñandú"}
+TRACK_WORDS = (["After", "Before", "Carry", "Dancing", "Every", "Falling", "Give", "Holding", "Into", "Just", "Keep",
+                "Leaving", "Morning", "Never", "Over", "Running"],
+               ["Me Home", "the Light", "Your Name", "the River", "Tonight", "Again", "the Rain", "Slowly", "Forever",
+                "the Line", "Away", "Alone"])
+LABELS = ["Northwind Records", "Blue Harbor", "Lantern Music", "Solstice Audio", "Indie Records"]
+
+
+def favorite_albums():
+    """160 albums, 700 to 859, by every favorite artist but ARTIST_WITHOUT_ALBUMS. Their tracks join TRACKS."""
+    pool = [key for key in FAVORITE_ARTISTS if key != ARTIST_WITHOUT_ALBUMS]
+    albums = {}
+    for index in range(160):
+        key = 700 + index
+        artist = pool[index * 7 % len(pool)]
+        year = 1968 + index * 13 % 58
+        if index % 4 == 0:
+            quality, tags = "HI_RES_LOSSLESS", ["LOSSLESS", "HIRES_LOSSLESS"]
+        elif index % 8 == 1:
+            # Hi-res by its tags alone.
+            quality, tags = "LOSSLESS", ["LOSSLESS", "HIRES_LOSSLESS"]
+        elif index % 10 == 7:
+            quality, tags = "HIGH", []
+        else:
+            quality, tags = "LOSSLESS", ["LOSSLESS"]
+        if index % 11 == 0:
+            tags = tags + ["DOLBY_ATMOS"]
+        kind = "EP" if index % 9 == 4 else "SINGLE" if index % 13 == 6 else "COMPILATION" if index % 17 == 8 else "ALBUM"
+        title = ALBUM_TITLES.get(index) or f"{ALBUM_WORDS[0][index % 20]} {ALBUM_WORDS[1][(index // 20 + index) % 10]}"
+        value = {"id": key, "title": title, "cover": image_key("c0", key),
+                 "releaseDate": f"{year}-{1 + index % 12:02d}-{1 + index * 7 % 28:02d}", "type": kind,
+                 "numberOfTracks": 3 + index * 5 % 10, "numberOfVolumes": 1, "explicit": index % 5 == 1,
+                 "copyright": f"℗ {year} {LABELS[index % len(LABELS)]}", "upc": f"{key:012d}", "audioQuality": quality,
+                 "mediaMetadata": {"tags": tags}, "artist": short_artist(artist), "artists": [short_artist(artist)],
+                 "streamReady": True, "version": "Remastered" if index % 23 == 5 else None,
+                 "popularity": index * 37 % 100, "url": f"http://www.tidal.com/album/{key}"}
+        if index % 6 == 2:
+            value["artists"].append(short_artist(pool[(index * 7 + 3) % len(pool)], "FEATURED"))
+        embedded = {"id": key, "title": title, "cover": value["cover"], "releaseDate": value["releaseDate"]}
+        tracks = []
+        for number in range(1, value["numberOfTracks"] + 1):
+            track = key * 100 + number
+            TRACKS[track] = {"id": track, "title": f"{TRACK_WORDS[0][(index + number) % 16]} {TRACK_WORDS[1][(index * 3 + number * 5) % 12]}",
+                             "duration": 150 + track * 37 % 270, "trackNumber": number, "volumeNumber": 1,
+                             "explicit": value["explicit"] and number % 2 == 1, "isrc": f"QZAAA{track:07d}",
+                             "audioQuality": quality, "mediaMetadata": {"tags": list(tags)}, "streamReady": True,
+                             "replayGain": -7.0 + number % 4, "peak": 0.9, "artist": short_artist(artist),
+                             "artists": [short_artist(artist)], "album": embedded,
+                             "version": "Live" if track % 19 == 0 else None, "popularity": track % 100,
+                             "url": f"http://www.tidal.com/track/{track}"}
+            tracks.append(track)
+        value["duration"] = sum(TRACKS[track]["duration"] for track in tracks)
+        ALBUM_TRACKS[key] = tracks
+        albums[key] = value
+    return albums
+
+
+FAVORITE_ALBUMS = favorite_albums()
+ARTIST_ALBUMS = {key: [album_key for album_key, value in FAVORITE_ALBUMS.items() if value["artist"]["id"] == key]
+                 for key in FAVORITE_ARTISTS}
+# The first track of every favorite album and the second of the first 100: 260.
+FAVORITE_TRACK_IDS = [key * 100 + 1 for key in FAVORITE_ALBUMS] + [key * 100 + 2 for key in list(FAVORITE_ALBUMS)[:100]]
+
+OTHER_USER = {"id": 7001, "name": "Mara Quintana"}
+
+
+def playlist_key(number):
+    return f"aaaaaaaa-0000-4000-8000-{number:012d}"
+
+
+# The playlists the collection adds to PLAYLIST_MINE (top level) and
+# PLAYLIST_EDITORIAL (in FOLDER): number, title, owner (own, tidal or other)
+# and folder. Each has a square picture; PLAYLIST_EDITORIAL has only the
+# rectangular "image".
+COLLECTION_PLAYLISTS = [
+    (3, "Night Drive", "own", FOLDER),
+    (4, "Jazz Essentials", "tidal", "root"),
+    (5, "Beach Mornings", "own", FOLDER_A1),
+    (6, "Festival Warmup", "other", FOLDER_A1),
+    (7, "Deep Focus", "tidal", FOLDER_B),
+    (8, "Writing Sessions", "own", FOLDER_B),
+    (9, "Lo-fi Study", "other", FOLDER_B),
+    (10, "Sunday Vinyl", "other", "root"),
+    (11, "Gym Rotation", "own", "root"),
+    (12, "Ñu Wave Picks", "other", "root"),
+]
+PLAYLIST_TRACKS = {}
+# When each playlist joined the collection.
+PLAYLIST_ADDED = {PLAYLIST_MINE: "2023-01-01T00:00:00.000+0000", PLAYLIST_EDITORIAL: "2024-04-02T10:00:00.000+0000"}
+
+
+def collection_playlists():
+    for number, title, owner, _ in COLLECTION_PLAYLISTS:
+        key = playlist_key(number)
+        start = number * 17 % 200
+        tracks = FAVORITE_TRACK_IDS[start:start + 4 + number * 3 % 17]
+        PLAYLIST_TRACKS[key] = tracks
+        creator = {"id": USER, "name": "Tester"} if owner == "own" else {"id": 0} if owner == "tidal" else dict(OTHER_USER)
+        PLAYLISTS[key] = {"uuid": key, "title": title, "description": f"{title}, a playlist of the collection fixture.",
+                          "type": "EDITORIAL" if owner == "tidal" else "USER", "creator": creator,
+                          "publicPlaylist": owner != "own" or number % 2 == 1, "numberOfTracks": len(tracks),
+                          "numberOfVideos": 0, "duration": sum(TRACKS[track]["duration"] for track in tracks),
+                          "created": collection_day(number * 41),
+                          "lastUpdated": collection_day(number * 41 + 300 + number * 13 % 90, number),
+                          "squareImage": image_key("5a", number), "image": image_key("4e", number),
+                          "url": f"http://www.tidal.com/playlist/{key}", "popularity": number * 9 % 100}
+        PLAYLIST_ADDED[key] = collection_day(number * 41 + 20)
+
+
+collection_playlists()
+
+COLLECTION_FOLDERS = {
+    FOLDER: {"name": "Road Trips", "parent": "root", "createdAt": collection_day(100), "lastModifiedAt": collection_day(1000)},
+    FOLDER_A1: {"name": "Summer 2024", "parent": FOLDER, "createdAt": collection_day(480), "lastModifiedAt": collection_day(990)},
+    FOLDER_B: {"name": "Focus", "parent": "root", "createdAt": collection_day(200), "lastModifiedAt": collection_day(950)},
+    FOLDER_EMPTY: {"name": "Old Stuff", "parent": "root", "createdAt": collection_day(30), "lastModifiedAt": collection_day(30)},
+}
+
+
+def collection_tree():
+    """What each folder holds, by "root" or folder id: {"kind", "id", "addedAt"} entries."""
+    tree = {"root": [], **{key: [] for key in COLLECTION_FOLDERS}}
+    for key, folder in COLLECTION_FOLDERS.items():
+        tree[folder["parent"]].append({"kind": "FOLDER", "id": key, "addedAt": folder["createdAt"]})
+    placed = [(PLAYLIST_MINE, "root"), (PLAYLIST_EDITORIAL, FOLDER)]
+    placed += [(playlist_key(number), folder) for number, _, _, folder in COLLECTION_PLAYLISTS]
+    for key, folder in placed:
+        tree[folder].append({"kind": "PLAYLIST", "id": key, "addedAt": PLAYLIST_ADDED[key]})
+    return tree
+
+
+COLLECTION_TREE = collection_tree()
+
+
+def collection_favorites():
+    """The v1 favorites, newest first: {"created", "item"} entries per kind."""
+    albums = [{"created": collection_day(index * 61 % 160 * 7, index * 37 % 24), "item": FAVORITE_ALBUMS[700 + index]}
+              for index in range(160)]
+    artists = [{"created": collection_day(index * 11 % 30 * 35, index % 24), "item": FAVORITE_ARTISTS[3000 + index]}
+               for index in range(30)]
+    tracks = [{"created": collection_day(index * 97 % 260 * 4, index * 13 % 24), "item": TRACKS[key]}
+              for index, key in enumerate(FAVORITE_TRACK_IDS)]
+    # The playlists of others and of Tidal in the collection are its favorite playlists.
+    playlists = [{"created": entry["addedAt"], "item": PLAYLISTS[entry["id"]]}
+                 for entries in COLLECTION_TREE.values() for entry in entries
+                 if entry["kind"] == "PLAYLIST" and PLAYLISTS[entry["id"]]["creator"].get("id") != USER]
+    return {kind: sorted(entries, key=lambda entry: entry["created"], reverse=True)
+            for kind, entries in [("albums", albums), ("artists", artists), ("tracks", tracks), ("playlists", playlists)]}
+
+
+FAVORITES = collection_favorites()
+
+# Daily, discovery, new release and history mixes, and two radios.
+SAVED_MIX_SPECS = [
+    ("DAILY_MIX", "Daily Mix 1", "Aurora Vale, Cielo Rojo and more"),
+    ("DISCOVERY_MIX", "Discovery Mix", "New to you, picked every week"),
+    ("NEW_RELEASE_MIX", "New Arrivals", "Fresh releases from artists you follow"),
+    ("ARTIST_MIX", "Paloma Ríos", "Artist radio"),
+    ("TRACK_MIX", "Golden Coast", "Tomás Herrera"),
+    ("HISTORY_ALLTIME_MIX", "My All-Time Mix", "The tracks you play the most"),
+]
+
+
+def mix_images(key, detail=False):
+    digest = hashlib.sha256((("detail:" if detail else "") + key).encode()).hexdigest()
+    return {name: {"url": f"https://resources.tidal.com/images/{digest[:8]}/{digest[8:16]}/{size}x{size}.jpg",
+                   "width": size, "height": size} for name, size in [("SMALL", 320), ("MEDIUM", 640), ("LARGE", 1500)]}
+
+
+def saved_mix(key, added, updated=None):
+    """A saved mix as v2 favorites/mixes lists it, from the mix in MIXES."""
+    mix = MIXES[key]
+    return {"id": key, "mixType": mix.get("mixType", "DISCOVERY_MIX"), "dateAdded": v2_time(added),
+            "title": mix.get("title", ""), "subTitle": mix.get("subTitle", ""),
+            "images": mix.get("images") or mix_images(key), "detailImages": mix.get("detailImages") or mix_images(key, True),
+            "updated": v2_time(updated or added)}
+
+
+def saved_mixes():
+    mixes = []
+    for number, (kind, title, subtitle) in enumerate(SAVED_MIX_SPECS):
+        key = "00" + hashlib.sha256(f"saved-mix-{number}".encode()).hexdigest()[:28]
+        MIXES[key] = {"id": key, "title": title, "subTitle": subtitle, "mixType": kind, "images": mix_images(key),
+                      "detailImages": mix_images(key, True)}
+        added = datetime(2026, 6, 1, 8, tzinfo=timezone.utc) + timedelta(days=number * 29, hours=number)
+        mixes.append(saved_mix(key, added, added + timedelta(days=3 + number)))
+    return mixes
+
+
+SAVED_MIXES = saved_mixes()
 
 
 def page(items, query, default_limit=50):
@@ -320,6 +591,8 @@ def album_page(key):
         header["genre"] = None
     elif 500 <= key < 630:
         header["genre"] = "Pop" if key % 2 == 0 else None
+    elif key in FAVORITE_ALBUMS:
+        header["genre"] = ["Rock", "Jazz", "Electronic", "Folk", "Classical", "Soul"][key % 6]
     else:
         return None
     return {"rows": [{"modules": [{"type": "ALBUM_HEADER", "album": header}]}, {"modules": [{"type": "ALBUM_ITEMS"}]}]}
@@ -327,10 +600,50 @@ def album_page(key):
 
 # ------------------------------------------------------------------- server --
 
+def item_id(item):
+    return str(item.get("id", item.get("uuid", "")))
+
+
+def favorite_item(kind, key):
+    """The catalog entry a v1 favorite write names, or None when the mock does not know it."""
+    if kind == "playlists":
+        return PLAYLISTS.get(key)
+    if not key.isdigit():
+        return None
+    return {"albums": album, "artists": ARTISTS.get, "tracks": TRACKS.get}[kind](int(key))
+
+
+def favorite_artist_listing(key, kind, query):
+    """artists/<id>/albums or toptracks of a favorite artist, from its albums in the collection."""
+    albums = [FAVORITE_ALBUMS[album_key] for album_key in ARTIST_ALBUMS[key]]
+    if kind == "toptracks":
+        tracks = [TRACKS[track] for value in albums for track in ALBUM_TRACKS[value["id"]]]
+        return page(sorted(tracks, key=lambda track: (-track["popularity"], track["id"])), query)
+    kinds = {None: ("ALBUM",), "EPSANDSINGLES": ("EP", "SINGLE"), "COMPILATIONS": ("COMPILATION",)}.get(query.get("filter"), ())
+    found = [value for value in albums if value["type"] in kinds]
+    return page(sorted(found, key=lambda value: (value["releaseDate"], value["id"]), reverse=True), query)
+
+
+def failure(status, message):
+    return status, {}, {"status": status, "subStatus": 2001 if status == 404 else 1002, "userMessage": message}
+
+
 class World:
-    def __init__(self):
+    def __init__(self, sink=None):
         self.log = []
         self.lock = threading.Lock()
+        # Where each request and its status is traced when the mock runs alone.
+        self.sink = sink
+        # The collection the writes change; every request to the API holds it.
+        self.state = threading.RLock()
+        self.writes = 0
+        self.favorites = {kind: list(entries) for kind, entries in FAVORITES.items()}
+        self.folders = {key: dict(folder) for key, folder in COLLECTION_FOLDERS.items()}
+        self.tree = {key: [dict(entry) for entry in entries] for key, entries in COLLECTION_TREE.items()}
+        self.modified = COLLECTION_MODIFIED
+        self.mixes = [dict(mix) for mix in SAVED_MIXES]
+        prefixes = os.environ.get("CHILPA_TIDAL_MOCK_LIMITED", "")
+        self.limited = ["/" + prefix.strip().lstrip("/") for prefix in prefixes.split(",") if prefix.strip()]
 
     def record(self, entry):
         with self.lock:
@@ -340,8 +653,24 @@ class World:
         with self.lock:
             return list(self.log)
 
+    def trace(self, entry, status):
+        if self.sink is None:
+            return
+        line = json.dumps({"method": entry["method"], "host": entry["host"], "path": entry["path"],
+                           "query": entry["query"], "status": status}, ensure_ascii=False)
+        with self.lock:
+            self.sink.write(line + "\n")
+            self.sink.flush()
+
+    def tick(self):
+        """When the next write happens."""
+        self.writes += 1
+        return WRITES_START + timedelta(minutes=self.writes)
+
     def answer(self, method, host, path, query, form):
         """Status, extra headers and a body (bytes, or a value sent as JSON)."""
+        if any(path.startswith(prefix) or f"/{host}{path}".startswith(prefix) for prefix in self.limited):
+            return 429, {"Retry-After": "2"}, {"status": 429, "subStatus": 1002, "userMessage": "Too many requests"}
         if host == CDN:
             if path.startswith(SEGMENT_PATH):
                 number = path[len(SEGMENT_PATH):].removesuffix(".mp4")
@@ -365,25 +694,189 @@ class World:
             return 200, {"Content-Type": "text/xml"}, body.encode()
         if host != "api.tidal.com":
             return 404, {}, {"status": 404}
-        if method != "GET":
-            return self.write(method, path, query, form)
-        if path.startswith("/v1/"):
-            return self.v1(path[4:], query)
-        if path.startswith("/v2/"):
-            return self.v2(path[4:], query)
+        with self.state:
+            if method != "GET":
+                return self.write(method, path, query, form)
+            if path.startswith("/v1/"):
+                return self.v1(path[4:], query)
+            if path.startswith("/v2/"):
+                return self.v2(path[4:], query)
         return 404, {}, {"status": 404}
 
     def write(self, method, path, query, form):
         if path == "/v2/my-collection/playlists/folders/create-playlist":
             return 200, {}, {"trn": f"trn:playlist:{PLAYLIST_NEW}", "itemType": "PLAYLIST",
                              "data": {"uuid": PLAYLIST_NEW, "title": query.get("name"), "creator": {"id": USER}}}
+        if method == "PUT" and path == "/v2/my-collection/playlists/folders/remove":
+            return self.remove_folders(query)
         if path.startswith("/v2/my-collection/playlists/folders/"):
             return 200, {}, {}
+        if method == "PUT" and path in ("/v2/favorites/mixes/add", "/v2/favorites/mixes/remove"):
+            return self.save_mixes(path.endswith("/add"), query)
         if re.fullmatch(r"/v2/playlists/[\w-]+/set-(public|private)", path):
             return 200, {}, b""
-        if path.startswith("/v1/playlists/") or path.startswith(f"/v1/users/{USER}/favorites/"):
+        favorites = f"/v1/users/{USER}/favorites/"
+        if path.startswith(favorites):
+            self.favorite(method, path[len(favorites):].split("/"), form)
+            return 200, {"ETag": '"etag-after-write"'}, b""
+        if path.startswith("/v1/playlists/"):
             return 200, {"ETag": '"etag-after-write"'}, b""
         return 404, {}, {"status": 404}
+
+    def place(self, key):
+        """The folder ("root" or an id) holding the playlist or folder `key`, or None."""
+        return next((folder for folder, entries in self.tree.items() if any(entry["id"] == key for entry in entries)), None)
+
+    def favorite(self, method, parts, form):
+        """A v1 favorite write: POST <kind> saves the ids its form names, newest first, and DELETE
+        <kind>/<id> removes one. Saving or removing a playlist adds it to, or takes it from, the
+        collection's folders too, unless it is the account's own. An id the mock does not know, or
+        one already in that state, changes nothing; the answer is the same."""
+        kind = parts[0]
+        if kind not in self.favorites:
+            return
+        if method == "POST" and len(parts) == 1:
+            field = "uuids" if kind == "playlists" else kind[:-1] + "Ids"
+            for key in [key.strip() for key in form.get(field, "").split(",") if key.strip()]:
+                item = favorite_item(kind, key)
+                if item is None or any(item_id(entry["item"]) == key for entry in self.favorites[kind]):
+                    continue
+                moment = v1_time(self.tick())
+                self.favorites[kind].insert(0, {"created": moment, "item": item})
+                if kind == "playlists" and self.place(key) is None:
+                    self.tree["root"].append({"kind": "PLAYLIST", "id": key, "addedAt": moment})
+                    self.modified = moment
+        elif method == "DELETE" and len(parts) == 2:
+            key = parts[1]
+            kept = [entry for entry in self.favorites[kind] if item_id(entry["item"]) != key]
+            if len(kept) == len(self.favorites[kind]):
+                return
+            self.favorites[kind] = kept
+            moment = v1_time(self.tick())
+            folder = self.place(key) if kind == "playlists" else None
+            if folder is not None and PLAYLISTS[key]["creator"].get("id") != USER:
+                self.tree[folder] = [entry for entry in self.tree[folder] if entry["id"] != key]
+                if folder in self.folders:
+                    self.folders[folder]["lastModifiedAt"] = moment
+                self.modified = moment
+
+    def remove_folders(self, query):
+        """PUT my-collection/playlists/folders/remove?trns=trn:folder:<id>[,...]. An unknown folder
+        answers 404, as Tidal does for one already gone. A folder that still holds anything answers
+        400, the refusal the plugin explains as "Move or delete the playlists in this folder first"."""
+        keys = []
+        for name in [name.strip() for name in query.get("trns", "").split(",") if name.strip()]:
+            if not name.startswith("trn:folder:"):
+                return failure(400, "Only folders can be removed here")
+            key = name[len("trn:folder:"):]
+            if key not in self.folders:
+                return failure(404, "Folder not found")
+            if self.tree.get(key):
+                return failure(400, "Folder is not empty")
+            if key not in keys:
+                keys.append(key)
+        if not keys:
+            return failure(400, "No folder to remove")
+        moment = v1_time(self.tick())
+        for key in keys:
+            parent = self.folders.pop(key)["parent"]
+            self.tree.pop(key, None)
+            self.tree[parent] = [entry for entry in self.tree[parent] if entry["id"] != key]
+            if parent in self.folders:
+                self.folders[parent]["lastModifiedAt"] = moment
+        self.modified = moment
+        return 200, {}, {}
+
+    def save_mixes(self, add, query):
+        """PUT favorites/mixes/add|remove?mixIds=<id>[,...]&onArtifactNotFound=FAIL. Saving puts the
+        mix first (saving it again moves it there); with FAIL, an id not in MIXES answers 404.
+        Removing a mix that is not saved changes nothing."""
+        keys = [key.strip() for key in query.get("mixIds", "").split(",") if key.strip()]
+        if not keys:
+            return failure(400, "No mix named")
+        if not add:
+            self.mixes = [mix for mix in self.mixes if mix["id"] not in keys]
+            return 200, {}, b""
+        if query.get("onArtifactNotFound", "FAIL") == "FAIL" and any(key not in MIXES for key in keys):
+            return failure(404, "Mix not found")
+        for key in keys:
+            if key in MIXES:
+                moment = self.tick()
+                self.mixes = [mix for mix in self.mixes if mix["id"] != key] + [saved_mix(key, moment)]
+        return 200, {}, b""
+
+    def folder_item(self, entry, parent):
+        """One entry of a folder listing: a folder, or a playlist with the playlist in "data"."""
+        key = entry["id"]
+        if entry["kind"] == "FOLDER":
+            folder = self.folders[key]
+            return {"trn": f"trn:folder:{key}", "itemType": "FOLDER", "addedAt": entry["addedAt"],
+                    "lastModifiedAt": folder["lastModifiedAt"], "name": folder["name"], "parent": parent,
+                    "data": {"trn": f"trn:folder:{key}", "itemType": "FOLDER", "id": key, "name": folder["name"],
+                             "createdAt": folder["createdAt"], "lastModifiedAt": folder["lastModifiedAt"],
+                             "totalNumberOfItems": len(self.tree.get(key, []))}}
+        playlist = PLAYLISTS[key]
+        return {"trn": f"trn:playlist:{key}", "itemType": "PLAYLIST", "addedAt": entry["addedAt"],
+                "lastModifiedAt": playlist.get("lastUpdated") or entry["addedAt"], "name": playlist["title"],
+                "parent": parent, "data": dict(playlist, itemType="PLAYLIST")}
+
+    def folder_page(self, query):
+        """GET my-collection/playlists/folders?folderId=root|<id>&limit&offset&order=NAME|DATE
+        [&orderDirection]: folders first, then playlists, each in that order, paged by offset. The
+        page's lastModifiedAt is the collection's for root (it moves with every change in the tree),
+        the folder's own otherwise. An unknown folder answers 404."""
+        folder = query.get("folderId") or "root"
+        if folder != "root" and folder not in self.folders:
+            return failure(404, "Folder not found")
+        parent = None if folder == "root" else {"trn": f"trn:folder:{folder}", "id": folder, "name": self.folders[folder]["name"]}
+        entries = [self.folder_item(entry, parent) for entry in self.tree.get(folder, [])]
+        by_date = query.get("order") == "DATE"
+        descending = query.get("orderDirection", "ASC").upper() == "DESC"
+        ranked = []
+        for kind in ("FOLDER", "PLAYLIST"):
+            group = [entry for entry in entries if entry["itemType"] == kind]
+            ranked += sorted(group, key=lambda entry: (entry["addedAt"] if by_date else entry["name"].casefold(), entry["trn"]),
+                             reverse=descending)
+        value = page(ranked, query)
+        value["lastModifiedAt"] = self.modified if folder == "root" else self.folders[folder]["lastModifiedAt"]
+        return 200, {}, value
+
+    def mixes_page(self, query):
+        """GET favorites/mixes?limit&order=DATE&orderDirection=DESC[&cursor]: {"items", "cursor"}, newest
+        first unless orderDirection=ASC, at most MIXES_SERVER_PAGE per page. "cursor" is null on the
+        last page; a cursor this mock did not give answers 400."""
+        try:
+            size = max(1, min(int(query.get("limit", MIXES_SERVER_PAGE)), MIXES_SERVER_PAGE))
+        except ValueError:
+            return failure(400, "Invalid limit")
+        cursor = query.get("cursor") or ""
+        if cursor and not re.fullmatch(r"mixes-\d+", cursor):
+            return failure(400, "Invalid cursor")
+        start = int(cursor[len("mixes-"):]) if cursor else 0
+        newest = query.get("orderDirection", "DESC").upper() != "ASC"
+        entries = sorted(self.mixes, key=lambda mix: (mix["dateAdded"], mix["id"]), reverse=newest)
+        items = entries[start:start + size]
+        after = start + len(items)
+        return 200, {}, {"items": items, "cursor": f"mixes-{after}" if after < len(entries) else None}
+
+    def favorites_page(self, kind, query):
+        """GET users/<user>/favorites/<kind>?limit&offset[&order=DATE|NAME&orderDirection]: DATE by
+        when each was saved, NAME by title or name; without order, newest first."""
+        entries = list(self.favorites.get(kind, []))
+        descending = query.get("orderDirection", "ASC").upper() == "DESC"
+        if query.get("order") == "DATE":
+            entries.sort(key=lambda entry: (entry["created"], item_id(entry["item"])), reverse=descending)
+        elif query.get("order") == "NAME":
+            entries.sort(key=lambda entry: (str(entry["item"].get("title") or entry["item"].get("name") or "").casefold(),
+                                            item_id(entry["item"])), reverse=descending)
+        return page(entries, query)
+
+    def membership(self):
+        """GET users/<user>/favorites/ids: the id of every favorite by kind, as strings."""
+        kinds = {"ALBUM": "albums", "ARTIST": "artists", "TRACK": "tracks", "PLAYLIST": "playlists"}
+        value = {field: [item_id(entry["item"]) for entry in self.favorites[kind]] for field, kind in kinds.items()}
+        value["VIDEO"] = []
+        return value
 
     def v2(self, path, query):
         if path == "home/feed/static":
@@ -391,15 +884,9 @@ class World:
         if path.startswith("home/pages/"):
             return 200, {}, {"title": "View all", "items": [{"type": "ALBUM", "data": ALBUMS[10]}, {"type": "ALBUM", "data": ALBUMS[11]}]}
         if path == "my-collection/playlists/folders":
-            folder = query.get("folderId")
-            if folder == "root":
-                items = [{"itemType": "FOLDER", "name": "Sub", "data": {"id": FOLDER, "name": "Sub", "itemType": "FOLDER"}},
-                         {"itemType": "PLAYLIST", "name": "Mine", "data": dict(PLAYLISTS[PLAYLIST_MINE], itemType="PLAYLIST")}]
-            elif folder == FOLDER:
-                items = [{"itemType": "PLAYLIST", "data": dict(PLAYLISTS[PLAYLIST_EDITORIAL])}]
-            else:
-                items = []
-            return 200, {}, page(items, query)
+            return self.folder_page(query)
+        if path == "favorites/mixes":
+            return self.mixes_page(query)
         return 404, {}, {"status": 404}
 
     def v1(self, path, query):
@@ -444,7 +931,9 @@ class World:
         if path == "search/albums":
             return 200, {}, page([ALBUMS[10], ALBUMS[12], dict(ALBUMS[11], copyright="℗ indie records")], query)
         if parts[0] == "users" and len(parts) == 4 and parts[1] == str(USER) and parts[2] == "favorites":
-            return 200, {}, page(favorite_entries(parts[3]), query)
+            if parts[3] == "ids":
+                return 200, {}, self.membership()
+            return 200, {}, self.favorites_page(parts[3], query)
         if parts[0] == "tracks" and len(parts) >= 2 and parts[1].isdigit():
             return self.track(int(parts[1]), parts[2:], query)
         if parts[0] == "albums" and len(parts) >= 2 and parts[1].isdigit():
@@ -516,6 +1005,8 @@ class World:
             return 404, {}, {"status": 404}
         if not rest:
             return 200, {}, ARTISTS[key]
+        if key in FAVORITE_ARTISTS and rest in (["albums"], ["toptracks"]):
+            return 200, {}, favorite_artist_listing(key, rest[0], query)
         if rest == ["bio"]:
             if key != 20:
                 return 404, {}, {"status": 404}
@@ -567,6 +1058,7 @@ class Handler(BaseHTTPRequestHandler):
                  "authorization": self.headers.get("Authorization")}
         self.server.world.record(entry)
         status, headers, value = self.server.world.answer(self.command, host, unquote(path), query, form)
+        self.server.world.trace(entry, status)
         data = value if isinstance(value, bytes) else json.dumps(value).encode()
         self.send_response(status)
         if not isinstance(value, bytes):
@@ -581,10 +1073,11 @@ class Handler(BaseHTTPRequestHandler):
     do_GET = do_POST = do_PUT = do_DELETE = do_HEAD = handle_any
 
 
-def serve():
-    """A started mock: (server, world, base URL). Stop it with server.shutdown()."""
-    world = World()
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+def serve(port=0, sink=None):
+    """A started mock on 127.0.0.1:`port` (0: a free one): (server, world, base URL). Stop it
+    with server.shutdown(). `sink`, a text file, receives each request and its status."""
+    world = World(sink)
+    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     server.daemon_threads = True
     server.world = world
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -592,3 +1085,30 @@ def serve():
 
 
 SEGMENT_FRAMES = [frames for _, frames in SEGMENTS]
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Serve the fake Tidal until stopped. The first line on stdout is "
+                                                 "its base address, the value for CHILPA_TIDAL_MOCK.")
+    parser.add_argument("--port", type=int, default=int(os.environ.get("CHILPA_TIDAL_MOCK_PORT") or 0),
+                        help="port on 127.0.0.1 (default: CHILPA_TIDAL_MOCK_PORT, else a free one)")
+    parser.add_argument("--log", type=pathlib.Path, help="append each request and its status to this file, one JSON line each")
+    args = parser.parse_args()
+    sink = args.log.open("a", encoding="utf-8") if args.log else None
+    server, _, base = serve(args.port, sink)
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    print(base, flush=True)
+    try:
+        while True:
+            signal.pause()
+    except (KeyboardInterrupt, SystemExit):
+        pass
+    finally:
+        server.shutdown()
+        server.server_close()
+        if sink:
+            sink.close()
+
+
+if __name__ == "__main__":
+    main()

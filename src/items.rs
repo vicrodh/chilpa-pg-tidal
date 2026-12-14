@@ -1,6 +1,7 @@
 //! Tidal entities mapped to Chilpa's shared album, artist and track models.
 
 use crate::descriptions::description;
+use crate::images::{image_url, ImageUse};
 use crate::json::{at, first, fold, int_at, list_at, text, truthy};
 use crate::state::{Failure, Result};
 use regex::Regex;
@@ -17,29 +18,7 @@ pub fn unbox(value: &Value) -> &Value {
 }
 
 pub fn image(value: &Value, kind: &str) -> String {
-    let mut key = first(value, &["cover", "squareImage", "image", "picture"]).clone();
-    if !truthy(&key) && kind == "track" {
-        return image(at(value, "album"), "album");
-    }
-    if key.is_object() {
-        let medium = at(at(&key, "MEDIUM"), "url");
-        key = if truthy(medium) { medium.clone() } else { at(&key, "url").clone() };
-    }
-    if !truthy(&key) {
-        let images = first(value, &["images", "mixImages"]);
-        let found = match images {
-            Value::Array(items) => items.iter().map(|v| at(v, "url")).find(|url| truthy(url)),
-            Value::Object(fields) => fields.values().map(|v| at(v, "url")).find(|url| truthy(url)),
-            _ => None,
-        };
-        key = found.cloned().unwrap_or(Value::Null);
-    }
-    let Some(key) = key.as_str() else { return String::new() };
-    if key.starts_with("https://") {
-        return key.to_string();
-    }
-    let size = if kind == "artist" { "750x750" } else { "640x640" };
-    format!("https://resources.tidal.com/images/{}/{size}.jpg", key.replace('-', "/"))
+    image_url(value, kind, ImageUse::Card)
 }
 
 /// Seconds since the epoch of an ISO 8601 date the provider sends.
@@ -107,6 +86,28 @@ fn quote_label(name: &str) -> String {
 }
 
 pub fn card(raw: &Value, kind: Option<&str>, user: &str) -> Value {
+    build_card(raw, kind, user, ImageUse::Card)
+}
+
+/// The same card, with the image sized for the header of its own page.
+pub fn header_card(raw: &Value, kind: Option<&str>, user: &str) -> Value {
+    build_card(raw, kind, user, ImageUse::Header)
+}
+
+/// The card of a record the host reads whole (album.get, playlist.get, a
+/// mix): the host keeps its `image` as the record's card, so that is the
+/// card's size, and the image sized for the record's header goes in
+/// `header_image`.
+pub fn record_card(raw: &Value, kind: &str, user: &str) -> Value {
+    let mut result = build_card(raw, Some(kind), user, ImageUse::Card);
+    let header = image_url(unbox(raw), kind, ImageUse::Header);
+    if !header.is_empty() {
+        result["header_image"] = json!(header);
+    }
+    result
+}
+
+fn build_card(raw: &Value, kind: Option<&str>, user: &str, usage: ImageUse) -> Value {
     let value = unbox(raw);
     let hint = text(at(raw, "type")).to_lowercase();
     let kind = match kind {
@@ -136,7 +137,7 @@ pub fn card(raw: &Value, kind: Option<&str>, user: &str) -> Value {
     result.insert("kind".into(), json!(if kind == "mix" { "playlist" } else { kind }));
     result.insert("ref".into(), json!(format!("{kind}:{key}")));
     result.insert("title".into(), json!(title));
-    result.insert("image".into(), json!(image(value, kind)));
+    result.insert("image".into(), json!(image_url(value, kind, usage)));
     result.insert("artist".into(), json!(text(at(&artist, "name"))));
     result.insert("description".into(), json!(description(&text_or_empty(at(value, "description")))));
     result.insert("explicit".into(), json!(truthy(at(value, "explicit"))));

@@ -2,7 +2,7 @@
 //! bounded single-flight cache for catalog reads.
 
 use serde_json::{Map, Value};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::Write;
 use std::path::Path;
@@ -109,6 +109,8 @@ struct CacheState {
     entries: HashMap<String, (Instant, Value)>,
     order: VecDeque<String>,
     flights: HashMap<String, Flight>,
+    /// Keys removed while their fetch was in flight; the answer is not stored.
+    stale: HashSet<String>,
     epoch: u64,
 }
 
@@ -120,7 +122,7 @@ pub struct Cache {
 
 impl Default for Cache {
     fn default() -> Self {
-        Cache { state: Mutex::new(CacheState { entries: HashMap::new(), order: VecDeque::new(), flights: HashMap::new(), epoch: 0 }) }
+        Cache { state: Mutex::new(CacheState { entries: HashMap::new(), order: VecDeque::new(), flights: HashMap::new(), stale: HashSet::new(), epoch: 0 }) }
     }
 }
 
@@ -130,6 +132,16 @@ impl Cache {
         state.entries.clear();
         state.order.clear();
         state.epoch += 1;
+    }
+
+    /// Removes the entries whose key matches; a fetch in flight for such a key
+    /// does not store its answer, while other keys are untouched.
+    pub fn remove_where(&self, keep_out: impl Fn(&str) -> bool) {
+        let mut state = self.state.lock().unwrap();
+        state.entries.retain(|key, _| !keep_out(key));
+        state.order.retain(|key| !keep_out(key));
+        let flying: Vec<String> = state.flights.keys().filter(|key| keep_out(key)).cloned().collect();
+        state.stale.extend(flying);
     }
 
     fn fresh(state: &CacheState, key: &str) -> Option<Value> {
@@ -167,7 +179,7 @@ impl Cache {
         let result = fetch();
         let mut state = self.state.lock().unwrap();
         if let Ok(value) = &result {
-            if owner == state.epoch {
+            if owner == state.epoch && !state.stale.contains(key) {
                 if state.entries.insert(key.to_string(), (Instant::now() + ttl, value.clone())).is_some() {
                     state.order.retain(|existing| existing != key);
                 }
@@ -181,6 +193,7 @@ impl Cache {
         }
         if state.flights.get(key).is_some_and(|current| Arc::ptr_eq(current, &flight)) {
             state.flights.remove(key);
+            state.stale.remove(key);
         }
         drop(state);
         let (busy, done) = &*flight;
@@ -221,6 +234,33 @@ mod tests {
         assert_eq!(value.unwrap(), json!(1));
         assert_eq!(cache.get("k", || Ok(json!(2))).unwrap(), json!(2));
         assert_eq!(cache.get("k", || Ok(json!(3))).unwrap(), json!(2));
+    }
+
+    #[test]
+    fn remove_where_drops_matching_keys_only() {
+        let cache = Cache::default();
+        let fetches = std::cell::Cell::new(0);
+        let get = |key: &str| cache.get(key, || { fetches.set(fetches.get() + 1); Ok(json!(fetches.get())) }).unwrap();
+        for key in ["gone/a", "kept/b", "gone/c"] {
+            get(key);
+        }
+        assert_eq!(fetches.get(), 3);
+        cache.remove_where(|key| key.starts_with("gone"));
+        get("kept/b");
+        assert_eq!(fetches.get(), 3);
+        get("gone/a");
+        get("gone/c");
+        assert_eq!(fetches.get(), 5);
+    }
+
+    #[test]
+    fn remove_where_keeps_an_in_flight_fetch_of_a_kept_key_and_drops_a_removed_one() {
+        let cache = Cache::default();
+        cache.get("gone/x", || { cache.remove_where(|key| key.starts_with("gone")); Ok(json!(1)) }).unwrap();
+        cache.get("kept/y", || { cache.remove_where(|key| key.starts_with("gone")); Ok(json!(1)) }).unwrap();
+        assert_eq!(cache.get("gone/x", || Ok(json!(2))).unwrap(), json!(2));
+        assert_eq!(cache.get("kept/y", || Ok(json!(3))).unwrap(), json!(1));
+        assert_eq!(cache.get("gone/x", || Ok(json!(4))).unwrap(), json!(2), "the stale mark is cleared");
     }
 
     fn cache_clear_from_inside(cache: &Cache) {

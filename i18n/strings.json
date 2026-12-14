@@ -107,15 +107,6 @@
   "ja": "アルバム",
   "nl": "Albums"
  },
- "Appears": {
-  "es": "Aparece en",
-  "de": "Erscheint auf",
-  "fr": "Apparaît sur",
-  "pt": "Participações",
-  "ru": "Участие в релизах",
-  "ja": "参加作品",
-  "nl": "Te horen op"
- },
  "Appears on": {
   "es": "Aparece en",
   "de": "Erscheint auf",
@@ -187,15 +178,6 @@
   "ru": "Десятилетия",
   "ja": "年代",
   "nl": "Decennia"
- },
- "EPs and singles": {
-  "es": "EPs y sencillos",
-  "de": "EPs und Singles",
-  "fr": "EP et singles",
-  "pt": "EPs e singles",
-  "ru": "Мини-альбомы и синглы",
-  "ja": "EPとシングル",
-  "nl": "EP's en singles"
  },
  "Explore": {
   "es": "Explorar",
@@ -467,15 +449,6 @@
   "ja": "類似アーティスト",
   "nl": "Vergelijkbare artiesten"
  },
- "Singles": {
-  "es": "Sencillos",
-  "de": "Singles",
-  "fr": "Singles",
-  "pt": "Singles",
-  "ru": "Синглы",
-  "ja": "シングル",
-  "nl": "Singles"
- },
  "Staff Picks": {
   "es": "Selección editorial",
   "de": "Redaktionstipps",
@@ -727,5 +700,509 @@
   "ru": "Готово",
   "ja": "完了",
   "nl": "Gereed"
+ },
+ "Library": {
+  "es": "Biblioteca",
+  "de": "Bibliothek",
+  "fr": "Bibliothèque",
+  "pt": "Biblioteca",
+  "ru": "Библиотека",
+  "ja": "ライブラリ",
+  "nl": "Bibliotheek"
+ },
+ "All": {
+  "es": "Todo",
+  "de": "Alle",
+  "fr": "Tout",
+  "pt": "Todos",
+  "ru": "Все",
+  "ja": "すべて",
+  "nl": "Alle"
+ },
+ "Profiles": {
+  "es": "Perfiles",
+  "de": "Profile",
+  "fr": "Profils",
+  "pt": "Perfis",
+  "ru": "Профили",
+  "ja": "プロフィール",
+  "nl": "Profielen"
+ },
+ "Mixes & Radios": {
+  "es": "Mixes y radios",
+  "de": "Mixe und Radios",
+  "fr": "Mix et radios",
+  "pt": "Mixes e rádios",
+  "ru": "Миксы и радио",
+  "ja": "ミックスとラジオ",
+  "nl": "Mixes en radio's"
+ },
+ "Mixes": {
+  "es": "Mixes",
+  "de": "Mixe",
+  "fr": "Mix",
+  "pt": "Mixes",
+  "ru": "Миксы",
+  "ja": "ミックス",
+  "nl": "Mixes"
+ },
+ "Radios": {
+  "es": "Radios",
+  "de": "Radios",
+  "fr": "Radios",
+  "pt": "Rádios",
+  "ru": "Радио",
+  "ja": "ラジオ",
+  "nl": "Radio's"
+ },
+ "Search": {
+  "es": "Buscar",
+  "de": "Suche",
+  "fr": "Rechercher",
+  "pt": "Buscar",
+  "ru": "Поиск",
+  "ja": "検索",
+  "nl": "Zoeken"
+ },
+ "Hi-Res only": {
+  "es": "Solo Hi-Res",
+  "de": "Nur Hi-Res",
+  "fr": "Hi-Res uniquement",
+  "pt": "Somente Hi-Res",
+  "ru": "Только Hi-Res",
+  "ja": "ハイレゾのみ",
+  "nl": "Alleen Hi-Res"
+ },
+ "Explicit only": {
+  "es": "Solo explícitos",
+  "de": "Nur explizit",
+  "fr": "Contenu explicite uniquement",
+  "pt": "Somente explícitos",
+  "ru": "Только откровенное содержание",
+  "ja": "露骨な表現ありのみ",
+  "nl": "Alleen expliciet"
+ },
+ "Owner": {
+  "es": "Propietario",
+  "de": "Eigentümer",
+  "fr": "Propriétaire",
+  "pt": "Proprietário",
+  "ru": "Владелец",
+  "ja": "作成者",
+  "nl": "Eigenaar"
+ },
+ "My playlists": {
+  "es": "Mis playlists",
+  "de": "Meine Playlists",
+  "fr": "Mes playlists",
+  "pt": "Minhas playlists",
+  "ru": "Мои плейлисты",
+  "ja": "マイプレイリスト",
+  "nl": "Mijn afspeellijsten"
+ },
+ "Tidal": {
+  "es": "Tidal",
+  "de": "Tidal",
+  "fr": "Tidal",
+  "pt": "Tidal",
+  "ru": "Tidal",
+  "ja": "Tidal",
+  "nl": "Tidal"
+ },
+ "Other listeners": {
+  "es": "Otros oyentes",
+  "de": "Andere Hörer",
+  "fr": "Autres auditeurs",
+  "pt": "Outros ouvintes",
+  "ru": "Другие слушатели",
+  "ja": "他のリスナー",
+  "nl": "Andere luisteraars"
+ },
+ "Folder": {
+  "es": "Carpeta",
+  "de": "Ordner",
+  "fr": "Dossier",
+  "pt": "Pasta",
+  "ru": "Папка",
+  "ja": "フォルダー",
+  "nl": "Map"
+ },
+ "All folders": {
+  "es": "Todas las carpetas",
+  "de": "Alle Ordner",
+  "fr": "Tous les dossiers",
+  "pt": "Todas as pastas",
+  "ru": "Все папки",
+  "ja": "すべてのフォルダー",
+  "nl": "Alle mappen"
+ },
+ "Top level": {
+  "es": "Nivel superior",
+  "de": "Oberste Ebene",
+  "fr": "Premier niveau",
+  "pt": "Nível de cima",
+  "ru": "Верхний уровень",
+  "ja": "最上位",
+  "nl": "Bovenste niveau"
+ },
+ "Untitled folder": {
+  "es": "Carpeta sin título",
+  "de": "Unbenannter Ordner",
+  "fr": "Dossier sans titre",
+  "pt": "Pasta sem título",
+  "ru": "Папка без названия",
+  "ja": "名前のないフォルダー",
+  "nl": "Naamloze map"
+ },
+ "Type": {
+  "es": "Tipo",
+  "de": "Typ",
+  "fr": "Type",
+  "pt": "Tipo",
+  "ru": "Тип",
+  "ja": "種類",
+  "nl": "Type"
+ },
+ "Date added (newest first)": {
+  "es": "Fecha de alta (más nuevos primero)",
+  "de": "Hinzugefügt am (neueste zuerst)",
+  "fr": "Date d'ajout (plus récents d'abord)",
+  "pt": "Data de adição (mais recentes primeiro)",
+  "ru": "Дата добавления (сначала новые)",
+  "ja": "追加日（新しい順）",
+  "nl": "Datum toegevoegd (nieuwste eerst)"
+ },
+ "Date added (oldest first)": {
+  "es": "Fecha de alta (más viejos primero)",
+  "de": "Hinzugefügt am (älteste zuerst)",
+  "fr": "Date d'ajout (plus anciens d'abord)",
+  "pt": "Data de adição (mais antigos primeiro)",
+  "ru": "Дата добавления (сначала старые)",
+  "ja": "追加日（古い順）",
+  "nl": "Datum toegevoegd (oudste eerst)"
+ },
+ "Name (A–Z)": {
+  "es": "Nombre (A–Z)",
+  "de": "Name (A–Z)",
+  "fr": "Nom (A–Z)",
+  "pt": "Nome (A–Z)",
+  "ru": "Имя (A–Z)",
+  "ja": "名前（A–Z）",
+  "nl": "Naam (A–Z)"
+ },
+ "Name (Z–A)": {
+  "es": "Nombre (Z–A)",
+  "de": "Name (Z–A)",
+  "fr": "Nom (Z–A)",
+  "pt": "Nome (Z–A)",
+  "ru": "Имя (Z–A)",
+  "ja": "名前（Z–A）",
+  "nl": "Naam (Z–A)"
+ },
+ "Title (A–Z)": {
+  "es": "Título (A–Z)",
+  "de": "Titel (A–Z)",
+  "fr": "Titre (A–Z)",
+  "pt": "Título (A–Z)",
+  "ru": "Название (A–Z)",
+  "ja": "タイトル（A–Z）",
+  "nl": "Titel (A–Z)"
+ },
+ "Title (Z–A)": {
+  "es": "Título (Z–A)",
+  "de": "Titel (Z–A)",
+  "fr": "Titre (Z–A)",
+  "pt": "Título (Z–A)",
+  "ru": "Название (Z–A)",
+  "ja": "タイトル（Z–A）",
+  "nl": "Titel (Z–A)"
+ },
+ "Artist (A–Z)": {
+  "es": "Artista (A–Z)",
+  "de": "Künstler (A–Z)",
+  "fr": "Artiste (A–Z)",
+  "pt": "Artista (A–Z)",
+  "ru": "Исполнитель (A–Z)",
+  "ja": "アーティスト（A–Z）",
+  "nl": "Artiest (A–Z)"
+ },
+ "Artist (Z–A)": {
+  "es": "Artista (Z–A)",
+  "de": "Künstler (Z–A)",
+  "fr": "Artiste (Z–A)",
+  "pt": "Artista (Z–A)",
+  "ru": "Исполнитель (Z–A)",
+  "ja": "アーティスト（Z–A）",
+  "nl": "Artiest (Z–A)"
+ },
+ "Album (A–Z)": {
+  "es": "Álbum (A–Z)",
+  "de": "Album (A–Z)",
+  "fr": "Album (A–Z)",
+  "pt": "Álbum (A–Z)",
+  "ru": "Альбом (A–Z)",
+  "ja": "アルバム（A–Z）",
+  "nl": "Album (A–Z)"
+ },
+ "Album (Z–A)": {
+  "es": "Álbum (Z–A)",
+  "de": "Album (Z–A)",
+  "fr": "Album (Z–A)",
+  "pt": "Álbum (Z–A)",
+  "ru": "Альбом (Z–A)",
+  "ja": "アルバム（Z–A）",
+  "nl": "Album (Z–A)"
+ },
+ "Release date (newest first)": {
+  "es": "Fecha de lanzamiento (más nuevos primero)",
+  "de": "Veröffentlichungsdatum (neueste zuerst)",
+  "fr": "Date de sortie (plus récents d'abord)",
+  "pt": "Data de lançamento (mais recentes primeiro)",
+  "ru": "Дата релиза (сначала новые)",
+  "ja": "リリース日（新しい順）",
+  "nl": "Uitgavedatum (nieuwste eerst)"
+ },
+ "Release date (oldest first)": {
+  "es": "Fecha de lanzamiento (más viejos primero)",
+  "de": "Veröffentlichungsdatum (älteste zuerst)",
+  "fr": "Date de sortie (plus anciens d'abord)",
+  "pt": "Data de lançamento (mais antigos primeiro)",
+  "ru": "Дата релиза (сначала старые)",
+  "ja": "リリース日（古い順）",
+  "nl": "Uitgavedatum (oudste eerst)"
+ },
+ "Duration (shortest first)": {
+  "es": "Duración (más cortas primero)",
+  "de": "Dauer (kürzeste zuerst)",
+  "fr": "Durée (plus courtes d'abord)",
+  "pt": "Duração (mais curtas primeiro)",
+  "ru": "Длительность (сначала короткие)",
+  "ja": "再生時間（短い順）",
+  "nl": "Duur (kortste eerst)"
+ },
+ "Duration (longest first)": {
+  "es": "Duración (más largas primero)",
+  "de": "Dauer (längste zuerst)",
+  "fr": "Durée (plus longues d'abord)",
+  "pt": "Duração (mais longas primeiro)",
+  "ru": "Длительность (сначала длинные)",
+  "ja": "再生時間（長い順）",
+  "nl": "Duur (langste eerst)"
+ },
+ "Last updated (newest first)": {
+  "es": "Fecha de actualización (más nuevas primero)",
+  "de": "Zuletzt aktualisiert (neueste zuerst)",
+  "fr": "Date de mise à jour (plus récentes d'abord)",
+  "pt": "Data de atualização (mais recentes primeiro)",
+  "ru": "Дата обновления (сначала новые)",
+  "ja": "最終更新日（新しい順）",
+  "nl": "Laatst bijgewerkt (nieuwste eerst)"
+ },
+ "Last updated (oldest first)": {
+  "es": "Fecha de actualización (más viejas primero)",
+  "de": "Zuletzt aktualisiert (älteste zuerst)",
+  "fr": "Date de mise à jour (plus anciennes d'abord)",
+  "pt": "Data de atualização (mais antigas primeiro)",
+  "ru": "Дата обновления (сначала старые)",
+  "ja": "最終更新日（古い順）",
+  "nl": "Laatst bijgewerkt (oudste eerst)"
+ },
+ "Created (newest first)": {
+  "es": "Fecha de creación (más nuevas primero)",
+  "de": "Erstellt (neueste zuerst)",
+  "fr": "Date de création (plus récentes d'abord)",
+  "pt": "Data de criação (mais recentes primeiro)",
+  "ru": "Дата создания (сначала новые)",
+  "ja": "作成日（新しい順）",
+  "nl": "Aangemaakt (nieuwste eerst)"
+ },
+ "Created (oldest first)": {
+  "es": "Fecha de creación (más viejas primero)",
+  "de": "Erstellt (älteste zuerst)",
+  "fr": "Date de création (plus anciennes d'abord)",
+  "pt": "Data de criação (mais antigas primeiro)",
+  "ru": "Дата создания (сначала старые)",
+  "ja": "作成日（古い順）",
+  "nl": "Aangemaakt (oudste eerst)"
+ },
+ "EPs & Singles": {
+  "es": "EPs y sencillos",
+  "de": "EPs und Singles",
+  "fr": "EP et singles",
+  "pt": "EPs e singles",
+  "ru": "Мини-альбомы и синглы",
+  "ja": "EPとシングル",
+  "nl": "EP's en singles"
+ },
+ "Move or delete the playlists in this folder first.": {
+  "es": "Mueve o elimina primero las playlists de esta carpeta.",
+  "de": "Verschiebe oder lösche zuerst die Playlists in diesem Ordner.",
+  "fr": "Déplacez ou supprimez d'abord les playlists de ce dossier.",
+  "pt": "Mova ou exclua primeiro as playlists desta pasta.",
+  "ru": "Сначала переместите или удалите плейлисты из этой папки.",
+  "ja": "先にこのフォルダー内のプレイリストを移動または削除してください。",
+  "nl": "Verplaats of verwijder eerst de afspeellijsten in deze map."
+ },
+ "This collection is too large to load at once.": {
+  "es": "Esta colección es demasiado grande para cargarla de una sola vez.",
+  "de": "Diese Sammlung ist zu groß, um sie auf einmal zu laden.",
+  "fr": "Cette collection est trop volumineuse pour être chargée en une seule fois.",
+  "pt": "Esta coleção é grande demais para ser carregada de uma só vez.",
+  "ru": "Эта коллекция слишком велика, чтобы загрузить её целиком.",
+  "ja": "このコレクションは大きすぎるため、一度に読み込めません。",
+  "nl": "Deze collectie is te groot om in één keer te laden."
+ },
+ "The folder collection exceeds the current limit.": {
+  "es": "La colección de carpetas supera el límite actual.",
+  "de": "Die Ordnersammlung überschreitet das aktuelle Limit.",
+  "fr": "La collection de dossiers dépasse la limite actuelle.",
+  "pt": "A coleção de pastas excede o limite atual.",
+  "ru": "Коллекция папок превышает текущий лимит.",
+  "ja": "フォルダーのコレクションが現在の上限を超えています。",
+  "nl": "De mappencollectie overschrijdt de huidige limiet."
+ },
+ "Tidal returned an incomplete list.": {
+  "es": "Tidal devolvió una lista incompleta.",
+  "de": "Tidal hat eine unvollständige Liste zurückgegeben.",
+  "fr": "Tidal a renvoyé une liste incomplète.",
+  "pt": "O Tidal retornou uma lista incompleta.",
+  "ru": "Tidal вернул неполный список.",
+  "ja": "Tidalから不完全なリストが返されました。",
+  "nl": "Tidal heeft een onvolledige lijst teruggegeven."
+ },
+ "Sign in to Tidal again.": {
+  "es": "Vuelve a iniciar sesión en Tidal.",
+  "de": "Melde dich erneut bei Tidal an.",
+  "fr": "Reconnectez-vous à Tidal.",
+  "pt": "Entre no Tidal novamente.",
+  "ru": "Войдите в Tidal ещё раз.",
+  "ja": "Tidalにもう一度ログインしてください。",
+  "nl": "Log opnieuw in bij Tidal."
+ },
+ "The library copy could not be saved.": {
+  "es": "No se pudo guardar la copia de la biblioteca.",
+  "de": "Die Kopie der Bibliothek konnte nicht gespeichert werden.",
+  "fr": "La copie de la bibliothèque n'a pas pu être enregistrée.",
+  "pt": "Não foi possível salvar a cópia da biblioteca.",
+  "ru": "Не удалось сохранить копию библиотеки.",
+  "ja": "ライブラリのコピーを保存できませんでした。",
+  "nl": "De kopie van de bibliotheek kon niet worden opgeslagen."
+ },
+ "Tidal is limiting requests. The library will load as soon as Tidal allows it.": {
+  "es": "Tidal está limitando las solicitudes. La biblioteca se cargará en cuanto Tidal lo permita.",
+  "de": "Tidal begrenzt die Anfragen. Die Bibliothek wird geladen, sobald Tidal es zulässt.",
+  "fr": "Tidal limite les requêtes. La bibliothèque se chargera dès que Tidal l'autorisera.",
+  "pt": "O Tidal está limitando as solicitações. A biblioteca será carregada assim que o Tidal permitir.",
+  "ru": "Tidal ограничивает число запросов. Библиотека загрузится, как только Tidal это позволит.",
+  "ja": "Tidalがリクエストを制限しています。許可され次第、ライブラリを読み込みます。",
+  "nl": "Tidal beperkt het aantal verzoeken. De bibliotheek wordt geladen zodra Tidal dat toestaat."
+ },
+ "Tidal is not answering. The library will load when it answers again.": {
+  "es": "Tidal no responde. La biblioteca se cargará cuando vuelva a responder.",
+  "de": "Tidal antwortet nicht. Die Bibliothek wird geladen, sobald Tidal wieder antwortet.",
+  "fr": "Tidal ne répond pas. La bibliothèque se chargera dès qu'il répondra de nouveau.",
+  "pt": "O Tidal não está respondendo. A biblioteca será carregada quando ele voltar a responder.",
+  "ru": "Tidal не отвечает. Библиотека загрузится, когда он снова ответит.",
+  "ja": "Tidalが応答していません。応答が戻り次第、ライブラリを読み込みます。",
+  "nl": "Tidal reageert niet. De bibliotheek wordt geladen zodra Tidal weer reageert."
+ },
+ "Tidal could not be reached. The library will load when the connection is back.": {
+  "es": "No se pudo conectar con Tidal. La biblioteca se cargará cuando vuelva la conexión.",
+  "de": "Tidal war nicht erreichbar. Die Bibliothek wird geladen, sobald die Verbindung wieder besteht.",
+  "fr": "Tidal est injoignable. La bibliothèque se chargera dès que la connexion sera rétablie.",
+  "pt": "Não foi possível acessar o Tidal. A biblioteca será carregada quando a conexão voltar.",
+  "ru": "Не удалось связаться с Tidal. Библиотека загрузится, когда соединение восстановится.",
+  "ja": "Tidalに接続できませんでした。接続が回復し次第、ライブラリを読み込みます。",
+  "nl": "Tidal was niet bereikbaar. De bibliotheek wordt geladen zodra de verbinding terug is."
+ },
+ "The library update was interrupted; it starts again.": {
+  "es": "La actualización de la biblioteca se interrumpió; se iniciará de nuevo.",
+  "de": "Die Aktualisierung der Bibliothek wurde unterbrochen; sie beginnt von vorn.",
+  "fr": "La mise à jour de la bibliothèque a été interrompue ; elle redémarre.",
+  "pt": "A atualização da biblioteca foi interrompida; ela será iniciada novamente.",
+  "ru": "Обновление библиотеки было прервано; оно начнётся заново.",
+  "ja": "ライブラリの更新が中断されました。もう一度開始します。",
+  "nl": "De update van de bibliotheek is onderbroken; hij begint opnieuw."
+ },
+ "This account cannot access this content.": {
+  "es": "Esta cuenta no puede acceder a este contenido.",
+  "de": "Dieses Konto hat keinen Zugriff auf diesen Inhalt.",
+  "fr": "Ce compte ne peut pas accéder à ce contenu.",
+  "pt": "Esta conta não pode acessar este conteúdo.",
+  "ru": "У этой учётной записи нет доступа к этому содержимому.",
+  "ja": "このアカウントはこのコンテンツにアクセスできません。",
+  "nl": "Dit account heeft geen toegang tot deze inhoud."
+ },
+ "This item is no longer available.": {
+  "es": "Este elemento ya no está disponible.",
+  "de": "Dieses Element ist nicht mehr verfügbar.",
+  "fr": "Cet élément n'est plus disponible.",
+  "pt": "Este item não está mais disponível.",
+  "ru": "Этот элемент больше недоступен.",
+  "ja": "このアイテムは利用できなくなりました。",
+  "nl": "Dit item is niet meer beschikbaar."
+ },
+ "Tidal could not complete the request.": {
+  "es": "Tidal no pudo completar la solicitud.",
+  "de": "Tidal konnte die Anfrage nicht abschließen.",
+  "fr": "Tidal n'a pas pu terminer la requête.",
+  "pt": "O Tidal não conseguiu concluir a solicitação.",
+  "ru": "Tidal не смог выполнить запрос.",
+  "ja": "Tidalはリクエストを完了できませんでした。",
+  "nl": "Tidal kon het verzoek niet voltooien."
+ },
+ "Tidal returned an unreadable response.": {
+  "es": "Tidal devolvió una respuesta ilegible.",
+  "de": "Tidal hat eine unlesbare Antwort zurückgegeben.",
+  "fr": "Tidal a renvoyé une réponse illisible.",
+  "pt": "O Tidal retornou uma resposta ilegível.",
+  "ru": "Tidal вернул нечитаемый ответ.",
+  "ja": "Tidalから読み取れない応答が返されました。",
+  "nl": "Tidal heeft een onleesbaar antwoord teruggegeven."
+ },
+ "Tidal returned an unexpected redirect.": {
+  "es": "Tidal devolvió una redirección inesperada.",
+  "de": "Tidal hat eine unerwartete Weiterleitung zurückgegeben.",
+  "fr": "Tidal a renvoyé une redirection inattendue.",
+  "pt": "O Tidal retornou um redirecionamento inesperado.",
+  "ru": "Tidal вернул неожиданное перенаправление.",
+  "ja": "Tidalから予期しないリダイレクトが返されました。",
+  "nl": "Tidal heeft een onverwachte omleiding teruggegeven."
+ },
+ "Tidal did not return the account and country information.": {
+  "es": "Tidal no devolvió la información de la cuenta y el país.",
+  "de": "Tidal hat die Informationen zu Konto und Land nicht zurückgegeben.",
+  "fr": "Tidal n'a pas renvoyé les informations sur le compte et le pays.",
+  "pt": "O Tidal não retornou as informações da conta e do país.",
+  "ru": "Tidal не вернул сведения об учётной записи и стране.",
+  "ja": "Tidalからアカウントと国の情報が返されませんでした。",
+  "nl": "Tidal heeft de account- en landgegevens niet teruggegeven."
+ },
+ "Sign in to Tidal first.": {
+  "es": "Primero inicia sesión en Tidal.",
+  "de": "Melde dich zuerst bei Tidal an.",
+  "fr": "Connectez-vous d'abord à Tidal.",
+  "pt": "Entre no Tidal primeiro.",
+  "ru": "Сначала войдите в Tidal.",
+  "ja": "先にTidalにログインしてください。",
+  "nl": "Log eerst in bij Tidal."
+ },
+ "New releases": {
+  "es": "Nuevos lanzamientos",
+  "de": "Neuerscheinungen",
+  "fr": "Nouveautés",
+  "pt": "Lançamentos",
+  "ru": "Новые релизы",
+  "ja": "新着リリース",
+  "nl": "Nieuwe releases"
+ },
+ "The library copy could not be opened.": {
+  "es": "No se pudo abrir la copia de la biblioteca.",
+  "de": "Die Kopie der Bibliothek konnte nicht geöffnet werden.",
+  "fr": "La copie de la bibliothèque n'a pas pu être ouverte.",
+  "pt": "Não foi possível abrir a cópia da biblioteca.",
+  "ru": "Не удалось открыть копию библиотеки.",
+  "ja": "ライブラリのコピーを開けませんでした。",
+  "nl": "De kopie van de bibliotheek kon niet worden geopend."
  }
 }

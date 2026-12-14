@@ -5,13 +5,26 @@ use crate::credits::Credits;
 use crate::descriptions::description;
 use crate::folders::collection as folder_collection;
 use crate::i18n::{tr, tr_with};
-use crate::items::{card, ident, reference, shelf, unbox};
+use crate::library::selection::{Selection, View};
+use crate::items::{card, header_card, ident, record_card, reference, shelf, unbox};
 use crate::json::{at, dumps_spaced, first, fold, int_at, list_at, param_int, quote_all, sha256_hex, str_at, text, truthy, unquote};
+use crate::playlist_items::PlaylistItems;
 use crate::state::{Cache, Failure, Result};
 use serde_json::{json, Map, Value};
 use std::sync::{Arc, Mutex};
 
 pub const DECADES: [&str; 7] = ["1950s", "1960s", "1970s", "1980s", "1990s", "2000s", "2010s"];
+
+/// An artist's release groups: the part of the page reference, the title its
+/// shelf and its own page carry, and the provider's filter.
+const RELEASE_GROUPS: [(&str, &str, Option<&str>); 3] = [
+    ("albums", "Albums", None),
+    ("singles", "EPs & Singles", Some("EPSANDSINGLES")),
+    ("appears", "Appears on", Some("COMPILATIONS")),
+];
+
+/// Rows of an artist's full top tracks page.
+const TOP_TRACKS_PAGE: i64 = 100;
 
 fn recent_genre_albums(albums: Vec<Value>, today: chrono::NaiveDate, limit: usize) -> Vec<Value> {
     let earliest = today - chrono::Days::new(180);
@@ -30,9 +43,18 @@ pub struct Catalog {
     locale: Mutex<String>,
     /// Whether the host draws a page's linked pages on a line under its tabs.
     subtabs: std::sync::atomic::AtomicBool,
+    /// Whether the host opens the plugin's own collection pages and sidebar tree.
+    collections: std::sync::atomic::AtomicBool,
+    /// Playlist tracks, kept while their playlist has not changed.
+    playlist_items: PlaylistItems,
 }
 
-fn cache_key(parts: &[&str]) -> String {
+/// Cache name of the Library playlists snapshot. It carries "my-collection"
+/// so a favorite, which changes that listing, drops it with the other
+/// collection keys.
+pub(crate) const PLAYLISTS_SNAPSHOT: &str = "my-collection-snapshot";
+
+pub(crate) fn cache_key(parts: &[&str]) -> String {
     parts.join("\u{1f}")
 }
 
@@ -42,7 +64,46 @@ fn values(rows: &Value) -> Vec<Value> {
 
 impl Catalog {
     pub fn new(client: Arc<Client>, cache: Arc<Cache>, credits: Option<Arc<Credits>>) -> Catalog {
-        Catalog { client, cache, credits, locale: Mutex::new("en_US".into()), subtabs: Default::default() }
+        Catalog { client, cache, credits, locale: Mutex::new("en_US".into()), subtabs: Default::default(),
+            collections: Default::default(), playlist_items: PlaylistItems::default() }
+    }
+
+    /// The name the playlist store gives a playlist of the signed-in user,
+    /// the same when reading and when forgetting it. It is also the name of
+    /// the playlist's tracks in the five-minute cache, which adds the version
+    /// when there is one.
+    fn playlist_items_key(&self, key: &str) -> String {
+        cache_key(&[&self.client.user(), "playlist-tracks", key])
+    }
+
+    /// Drops what is kept of a playlist the user just edited: its tracks in
+    /// the store and their five-minute copies, whatever their version.
+    pub fn forget_playlist(&self, key: &str) {
+        let name = self.playlist_items_key(key);
+        let versions = format!("{name}\u{1f}");
+        self.cache.remove_where(|cached| cached == name || cached.starts_with(&versions));
+        self.playlist_items.forget(&name);
+    }
+
+    /// Drops every kept playlist's tracks, at a sign-out or a change of account.
+    pub fn forget_playlists(&self) {
+        self.playlist_items.clear();
+    }
+
+    /// The version of a playlist: its last update, or its ETag when the
+    /// metadata `raw` carries none, with its track count and the time of its
+    /// last added track. Empty when there is neither a last update nor an
+    /// ETag, and then its tracks are not kept.
+    fn playlist_version(&self, key: &str, raw: &Value) -> String {
+        let updated = text(at(unbox(raw), "lastUpdated"));
+        if !updated.is_empty() {
+            return playlist_version_of(&updated, raw);
+        }
+        let path = format!("playlists/{key}");
+        let etag = self.cache.get(&cache_key(&[&self.client.user(), "playlist-etag", key]), || {
+            self.client.request(&path, &json!({}), "GET", None, None, false, None).map(|(_, etag)| json!(etag))
+        }).map(|etag| text(&etag)).unwrap_or_default();
+        playlist_version_of(&etag, raw)
     }
 
     pub fn set_locale(&self, locale: &str) {
@@ -55,6 +116,14 @@ impl Catalog {
 
     fn subtabs(&self) -> bool {
         self.subtabs.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn set_collections(&self, on: bool) {
+        self.collections.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn collections(&self) -> bool {
+        self.collections.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Gives a page's linked pages their own line when the host has one;
@@ -138,7 +207,7 @@ impl Catalog {
             return Err(Failure::invalid("Invalid library category."));
         }
         if kind == "playlists" {
-            let snapshot = self.cache.get(&cache_key(&[&user, "folder-collection"]), || folder_collection(self))?;
+            let snapshot = self.cache.get(&cache_key(&[&user, PLAYLISTS_SNAPSHOT]), || folder_collection(self))?;
             let items = list_at(&snapshot, "items");
             let start = (offset as usize).min(items.len());
             let end = (offset as usize).saturating_add(limit as usize).min(items.len());
@@ -232,7 +301,7 @@ impl Catalog {
         }).collect();
         let rows = track_context(rows, &format!("album:{key}"));
         let total = rows.len();
-        Ok(json!({"album": card(&raw, Some("album"), ""), "tracks": rows, "total": total}))
+        Ok(json!({"album": record_card(&raw, "album", ""), "tracks": rows, "total": total}))
     }
 
     pub fn artist(&self, params: &Value) -> Result<Value> {
@@ -249,11 +318,16 @@ impl Catalog {
             return crate::recommendations::playlist(self, &key);
         }
         if kind == "radio" {
-            let (category, id) = key.split_once(':').unwrap_or((&key, ""));
-            if !["track", "artist"].contains(&category) || id.is_empty() || !id.chars().all(|c| c.is_ascii_digit()) {
-                return Err(Failure::invalid("Invalid radio reference."));
-            }
-            let tracks = self.rows(&self.get(&format!("{category}s/{id}/radio"), &json!({"limit": 100}))?, Some("track"));
+            let artist_of_track = |track: &str| -> Result<String> {
+                let raw = self.get(&format!("tracks/{track}"), &json!({}))?;
+                Ok(text(&card(&raw, Some("track"), "")["artist_ref"]).strip_prefix("artist:").unwrap_or("").to_string())
+            };
+            let first_track_of_album = |album: &str| -> Result<String> {
+                let tracks = self.all_cached("album-tracks", album, &format!("albums/{album}/tracks"))?;
+                Ok(tracks.iter().map(|entry| ident(unbox(entry))).find(|id| !id.is_empty()).unwrap_or_default())
+            };
+            let paths = radio_paths(&key, &artist_of_track, &first_track_of_album)?;
+            let tracks = first_radio(&paths, &mut |path| Ok(self.rows(&self.get(path, &json!({"limit": 100}))?, Some("track"))))?;
             let total = tracks.len();
             return Ok(json!({"playlist": {"ref": at(params, "ref"), "title": tr(&self.locale(), "Radio"), "kind": "playlist"}, "tracks": tracks, "total": total}));
         }
@@ -264,15 +338,30 @@ impl Catalog {
                 .unwrap_or_else(|| json!({"id": key, "title": tr(&self.locale(), "Mix")}));
             let rows = track_context(self.rows(&Value::Array(self.all_cached("mix", &key, &format!("mixes/{key}/items"))?), Some("track")), &format!("mix:{key}"));
             let total = rows.len();
-            return Ok(json!({"playlist": card(&info, Some("mix"), ""), "tracks": rows, "total": total}));
+            return Ok(json!({"playlist": record_card(&info, "mix", ""), "tracks": rows, "total": total}));
         }
         if kind != "playlist" {
             return Err(Failure::invalid("Invalid playlist reference."));
         }
+        // The metadata comes first: tracks read after it are never older than the version they are kept under.
         let raw = self.get(&format!("playlists/{key}"), &json!({}))?;
-        let entries = self.all_cached("playlist-tracks", &key, &format!("playlists/{key}/items"))?;
+        let updated = self.playlist_version(&key, &raw);
+        // The tracks come through the five-minute cache as before, so a playlist the store
+        // cannot keep (too long, or without a version) reads as it always did. A versioned
+        // copy there is named by its version, so a copy of an older version is never kept
+        // under a newer one.
+        let cached = if updated.is_empty() { key.clone() } else { cache_key(&[&key, &updated]) };
+        let path = format!("playlists/{key}/items");
+        let name = self.playlist_items_key(&key);
+        let read = self.playlist_items.get(&name, &updated, || self.all_cached("playlist-tracks", &cached, &path))?;
+        if read.kept {
+            // The store holds the tracks now; the five-minute copy would be a second one.
+            let versioned = cache_key(&[&name, &updated]);
+            self.cache.remove_where(|cached| cached == versioned);
+        }
+        let entries: &[Value] = &read.rows;
         // Bind occurrence identity to a snapshot. API writes use indices, never song IDs.
-        let snapshot = snapshot_id(&entries);
+        let snapshot = snapshot_id(entries);
         let mut rows = Vec::new();
         for (position, raw_track) in entries.iter().enumerate() {
             let entry_type = match at(raw_track, "type") { Value::Null => "track".to_string(), other => text(other) };
@@ -286,7 +375,7 @@ impl Catalog {
             rows.push(item);
         }
         let total = rows.len();
-        Ok(json!({"playlist": card(&raw, Some("playlist"), &self.client.user()), "tracks": rows, "total": total}))
+        Ok(json!({"playlist": record_card(&raw, "playlist", &self.client.user()), "tracks": rows, "total": total}))
     }
 
     pub fn optional(&self, path: &str, params: &Value) -> Result<Value> {
@@ -356,12 +445,20 @@ impl Catalog {
         if r.starts_with("artist:") {
             return self.artist_page(r);
         }
+        if let Some(rest) = r.strip_prefix("artist-top:") {
+            return self.artist_top_tracks(rest);
+        }
         if r.starts_with("album:") {
             let album = self.album(&json!({"ref": r}))?;
             if album.get("album").is_none() {
                 return Ok(album);
             }
             let mut result = album["album"].clone();
+            // The page shows the record's header picture; its card keeps the card's.
+            let card_image = result["image"].clone();
+            if let Some(header) = result.get("header_image").filter(|image| image.as_str().is_some_and(|image| !image.is_empty())) {
+                result["image"] = header.clone();
+            }
             let key = reference(r, Some("album"))?.1;
             let review = self.optional(&format!("albums/{key}/review"), &json!({}))?;
             let review_text = match review.get("text") { Some(found) => text(found), None => text(at(&review, "review")) };
@@ -371,7 +468,16 @@ impl Catalog {
                 .map(|artist| json!({"id": at(artist, "id"), "name": at(artist, "name")})).collect();
             result["credits"] = json!(credits);
             let similar = self.rows(&self.optional(&format!("albums/{key}/similar"), &json!({}))?, Some("album"));
-            result["shelves"] = json!([shelf("similar", &tr(&self.locale(), "Related releases"), "album", similar, None)]);
+            let locale = self.locale();
+            let mut shelves = vec![shelf("similar", &tr(&locale, "Related releases"), "album", similar, None)];
+            // A shelf of only this album's radio becomes the header's Radio button.
+            // An album without tracks has no radio: there is no track to seed it.
+            if album["total"].as_u64().unwrap_or(0) > 0 {
+                let radio = json!({"kind": "playlist", "ref": format!("radio:album:{key}"),
+                    "title": tr_with(&locale, "{name} Radio", &[("name", &text(&result["title"]))]), "image": card_image});
+                shelves.push(shelf("radio", &tr(&locale, "Radio"), "playlist", vec![radio], None));
+            }
+            result["shelves"] = json!(shelves);
             return Ok(result);
         }
         if let Some(name) = r.strip_prefix("label:") {
@@ -407,21 +513,18 @@ impl Catalog {
                 Some(value) => value.parse().map_err(|_| Failure::invalid("Invalid page."))?,
                 None => 0,
             };
-            let filter = match group {
-                "albums" => Value::Null,
-                "singles" => json!("EPSANDSINGLES"),
-                "appears" => json!("COMPILATIONS"),
-                _ => return Err(Failure::invalid("Unknown release group.")),
+            let Some((_, group_title, filter)) = RELEASE_GROUPS.into_iter().find(|(name, _, _)| *name == group) else {
+                return Err(Failure::invalid("Unknown release group."));
             };
             let page = self.get(&format!("artists/{key}/albums"), &json!({"limit": 100, "offset": offset, "filter": filter}))?;
             let rows = self.rows(&page, Some("album"));
             // The next page starts after what came, not a fixed hundred on.
             let after = offset + rows.len() as i64;
             let next = (!rows.is_empty() && after < int_at(&page, "totalNumberOfItems", 0)).then(|| format!("artist:{key}:{group}:{after}"));
-            return Ok(json!({"title": tr(&self.locale(), &title_case(group)), "items": rows, "next": next}));
+            return Ok(json!({"title": tr(&self.locale(), group_title), "items": rows, "next": next}));
         }
         let raw = self.get(&format!("artists/{key}"), &json!({}))?;
-        let mut header = card(&raw, Some("artist"), "");
+        let mut header = header_card(&raw, Some("artist"), "");
         let bio = self.optional(&format!("artists/{key}/bio"), &json!({}))?;
         header["description"] = json!(description(&text(at(&bio, "text"))));
         header["description_source"] = json!(text(at(&bio, "source")));
@@ -440,12 +543,17 @@ impl Catalog {
         let title = text(&header["title"]);
         let image = header["image"].clone();
         let locale = self.locale();
+        // The shelf shows the first twenty; its more opens them all, from the start.
+        let top = self.optional(&format!("artists/{key}/toptracks"), &json!({"limit": 20}))?;
+        let fetched = list_at(&top, "items").len() as i64;
+        let more = (fetched > 0 && fetched < int_at(&top, "totalNumberOfItems", 0)).then(|| format!("artist-top:{key}"));
         let mut shelves = vec![shelf("tracks", &tr(&locale, "Popular tracks"), "track",
-            track_context(self.rows(&self.optional(&format!("artists/{key}/toptracks"), &json!({"limit": 20}))?, Some("track")), &format!("artist:{key}")), None)];
-        for (group, group_title, filter) in [("albums", "Albums", Value::Null), ("singles", "EPs and singles", json!("EPSANDSINGLES")), ("appears", "Appears on", json!("COMPILATIONS"))] {
+            track_context(dedupe_tracks(self.rows(&top, Some("track"))), &format!("artist:{key}")), more)];
+        for (group, group_title, filter) in RELEASE_GROUPS {
             let page = self.optional(&format!("artists/{key}/albums"), &json!({"limit": 30, "filter": filter}))?;
             let rows = self.rows(&page, Some("album"));
-            let more = ((rows.len() as i64) < int_at(&page, "totalNumberOfItems", 0)).then(|| format!("artist:{key}:{group}:{}", rows.len()));
+            // "See all" lists the whole group from its start, not after what the shelf shows.
+            let more = ((rows.len() as i64) < int_at(&page, "totalNumberOfItems", 0)).then(|| format!("artist:{key}:{group}:0"));
             shelves.push(shelf(group, &tr(&locale, group_title), "album", rows, more));
         }
         // The newest record is the latest release.
@@ -485,6 +593,25 @@ impl Catalog {
             shelves.push(shelf("influences", &tr(&locale, "Influences"), "artist", influences, None));
         }
         Ok(json!({"title": title, "header": header, "shelves": shelves}))
+    }
+
+    /// An artist's top tracks, a hundred at a time: `<artist>` from the
+    /// start, `<artist>:<offset>` from there on.
+    fn artist_top_tracks(&self, rest: &str) -> Result<Value> {
+        let (key, offset) = match rest.split_once(':') {
+            Some((key, offset)) => (key, offset.parse::<i64>().ok().filter(|offset| *offset >= 0).ok_or_else(|| Failure::invalid("Invalid page."))?),
+            None => (rest, 0),
+        };
+        let (_, key) = reference(&format!("artist:{key}"), Some("artist"))?;
+        let page = self.get(&format!("artists/{key}/toptracks"), &json!({"limit": TOP_TRACKS_PAGE, "offset": offset}))?;
+        let fetched = list_at(&page, "items").len() as i64;
+        // Same context as the artist page's shelf, so its rows and these are the same rows.
+        let rows = track_context(dedupe_tracks(self.rows(&page, Some("track"))), &format!("artist:{key}"));
+        // The next page starts after what came, folded duplicates included.
+        let after = offset + fetched;
+        let total = int_at(&page, "totalNumberOfItems", if fetched == TOP_TRACKS_PAGE { after + 1 } else { after });
+        let next = (fetched > 0 && after < total).then(|| format!("artist-top:{key}:{after}"));
+        Ok(json!({"title": tr(&self.locale(), "Popular tracks"), "items": rows, "next": next}))
     }
 
     pub fn discover(&self, r: &str) -> Result<Value> {
@@ -660,8 +787,13 @@ impl Catalog {
                 let rows: Vec<Value> = if kind != "mixed" { mapped_rows.clone() } else {
                     mapped_rows.iter().filter(|row| row["kind"] != "track").cloned().collect()
                 };
-                let mut section = shelf(&format!("{stable}:{kind}"), &text(at(module, "title")), &kind, rows,
-                    more.as_ref().map(|link| format!("browse:{}", quote_all(link))));
+                let mut more_ref = more.as_ref().map(|link| format!("browse:{}", quote_all(link)));
+                if self.collections() {
+                    if let Some(view) = collection_view_of(module) {
+                        more_ref = Some(Selection::link(view));
+                    }
+                }
+                let mut section = shelf(&format!("{stable}:{kind}"), &text(at(module, "title")), &kind, rows, more_ref);
                 if kind == "mixed" {
                     section["previous_ids"] = json!(groups.iter().map(|(name, _)| format!("{stable}:{name}")).collect::<Vec<_>>());
                     if let Some((_, tracks)) = groups.iter().find(|(name, _)| name == "track") {
@@ -755,6 +887,90 @@ fn track_context(mut tracks: Vec<Value>, context: &str) -> Vec<Value> {
     tracks
 }
 
+/// Track rows with each recording once, where it first appears. Two rows are
+/// the same recording when they share an ISRC; when either has none, when
+/// their titles match and their lengths differ by two seconds at most.
+fn dedupe_tracks(rows: Vec<Value>) -> Vec<Value> {
+    let isrc = |row: &Value| text(at(row, "isrc")).trim().to_ascii_uppercase();
+    let same = |a: &Value, b: &Value| {
+        let (code_a, code_b) = (isrc(a), isrc(b));
+        if !code_a.is_empty() && !code_b.is_empty() {
+            return code_a == code_b;
+        }
+        let title = fold(str_at(a, "title").trim());
+        let lengths = (at(a, "duration_ms").as_i64(), at(b, "duration_ms").as_i64());
+        !title.is_empty() && title == fold(str_at(b, "title").trim())
+            && matches!(lengths, (Some(length_a), Some(length_b)) if (length_a - length_b).abs() <= 2000)
+    };
+    let mut kept: Vec<Value> = Vec::new();
+    for row in rows {
+        if !kept.iter().any(|known| same(known, &row)) {
+            kept.push(row);
+        }
+    }
+    kept
+}
+
+/// The version a playlist's tracks are kept under: `base` (its last update or
+/// its ETag) with its track count and the time of its last added track,
+/// which move with its tracks even where the last update does not. Empty
+/// without a base: nothing is kept.
+fn playlist_version_of(base: &str, raw: &Value) -> String {
+    if base.is_empty() {
+        return String::new();
+    }
+    let playlist = unbox(raw);
+    cache_key(&[base, &text(at(playlist, "numberOfTracks")), &text(at(playlist, "lastItemAddedAt"))])
+}
+
+/// The tracks of the first radio in `paths` that has any. A radio Tidal does
+/// not have (404) or an empty one gives way to the next; any other failure,
+/// a limit among them, stops with it. When none has tracks the radio is
+/// empty, not gone.
+fn first_radio(paths: &[String], fetch: &mut dyn FnMut(&str) -> Result<Vec<Value>>) -> Result<Vec<Value>> {
+    for path in paths {
+        match fetch(path) {
+            Ok(tracks) if !tracks.is_empty() => return Ok(tracks),
+            Ok(_) => {}
+            Err(error) if error.status == Some(404) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(Vec::new())
+}
+
+/// The radios that stand for a reference, in the order to try them: a
+/// track's own radio, then its main artist's; an artist's radio; and for an
+/// album, which has no radio of its own, those of its first track. A track
+/// whose artist cannot be read keeps only its own radio.
+fn radio_paths(reference: &str, artist_of_track: &dyn Fn(&str) -> Result<String>,
+               first_track_of_album: &dyn Fn(&str) -> Result<String>) -> Result<Vec<String>> {
+    let numeric = |id: &str| !id.is_empty() && id.chars().all(|c| c.is_ascii_digit());
+    let (category, id) = reference.split_once(':').unwrap_or((reference, ""));
+    if !numeric(id) {
+        return Err(Failure::invalid("Invalid radio reference."));
+    }
+    match category {
+        "artist" => Ok(vec![format!("artists/{id}/radio")]),
+        "track" => {
+            let mut paths = vec![format!("tracks/{id}/radio")];
+            let artist = artist_of_track(id).unwrap_or_default();
+            if numeric(&artist) {
+                paths.push(format!("artists/{artist}/radio"));
+            }
+            Ok(paths)
+        }
+        "album" => {
+            let track = first_track_of_album(id)?;
+            if !numeric(&track) {
+                return Ok(Vec::new());
+            }
+            radio_paths(&format!("track:{track}"), artist_of_track, first_track_of_album)
+        }
+        _ => Err(Failure::invalid("Invalid radio reference.")),
+    }
+}
+
 fn title_case(text: &str) -> String {
     let mut out = String::new();
     let mut start = true;
@@ -779,6 +995,26 @@ pub fn snapshot_id(rows: &[Value]) -> String {
     sha256_hex(&dumps_spaced(&Value::Array(identities)))[..24].to_string()
 }
 
+/// The library view a home module opens from its "See all", when the module
+/// shows the user's own collection. Recognized by the page id in its view-all
+/// path, never by its (localized) title.
+fn collection_view_of(module: &Value) -> Option<View> {
+    let mut link = at(at(module, "showMore"), "apiPath").clone();
+    if !truthy(&link) {
+        link = at(module, "viewAll").clone();
+    }
+    if link.is_object() {
+        link = at(&link, "apiPath").clone();
+    }
+    let path = text(&link);
+    let segments: Vec<&str> = path.split('/').collect();
+    if segments.last() == Some(&"view-all") && segments.contains(&"YOUR_FAVORITE_ARTISTS") {
+        Some(View::Profiles)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -792,6 +1028,22 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn headers_use_header_images() {
+        let album = json!({"id": 4, "title": "Record", "cover": "ab-cd"});
+        assert!(header_card(&album, Some("album"), "")["image"].as_str().unwrap().ends_with("/ab/cd/1280x1280.jpg"));
+        assert!(card(&album, Some("album"), "")["image"].as_str().unwrap().ends_with("/ab/cd/640x640.jpg"));
+        let artist = json!({"id": 3, "name": "Artist", "picture": "aa-bb"});
+        assert!(header_card(&artist, Some("artist"), "")["image"].as_str().unwrap().ends_with("/aa/bb/750x750.jpg"));
+        let playlist = json!({"uuid": "u-1", "title": "List", "squareImage": "sq-1", "image": "re-1"});
+        assert!(header_card(&playlist, Some("playlist"), "")["image"].as_str().unwrap().ends_with("/sq/1/1080x1080.jpg"));
+        let mix = json!({"id": "m1", "title": "Mix", "images": {
+            "MEDIUM": {"width": 640, "url": "https://resources.tidal.com/images/m/640x640.jpg"},
+            "LARGE": {"width": 1500, "url": "https://resources.tidal.com/images/m/1500x1500.jpg"}}});
+        assert!(header_card(&mix, Some("mix"), "")["image"].as_str().unwrap().ends_with("/1500x1500.jpg"));
+        assert!(card(&mix, Some("mix"), "")["image"].as_str().unwrap().ends_with("/640x640.jpg"));
+    }
 
     #[test]
     fn the_snapshot_matches_the_identity_hash_of_earlier_versions() {
@@ -849,5 +1101,394 @@ mod tests {
     fn titles_capitalize_each_word() {
         assert_eq!(title_case("albums"), "Albums");
         assert_eq!(title_case("eps and singles"), "Eps And Singles");
+    }
+
+    /// A catalog with no account: a read the test did not answer fails before the network.
+    fn offline_catalog() -> (tempfile::TempDir, Catalog) {
+        let folder = tempfile::tempdir().unwrap();
+        let catalog = Catalog::new(Arc::new(Client::new(folder.path())), Arc::new(Cache::default()), None);
+        (folder, catalog)
+    }
+
+    fn home_module(title: &str, view_all: &str) -> Value {
+        json!({"id": format!("m-{title}"), "type": "ARTIST_LIST", "title": title, "viewAll": view_all,
+               "pagedList": {"items": [{"id": 3, "name": "Artist", "picture": "aa-bb"}]}})
+    }
+
+    fn home_more(catalog: &Catalog, module: Value) -> Value {
+        catalog.document(&json!({"rows": [{"modules": [module]}]}), "home")["shelves"][0]["more"].clone()
+    }
+
+    #[test]
+    fn collection_modules_link_to_the_library() {
+        let (_folder, catalog) = offline_catalog();
+        catalog.set_collections(true);
+        let module = home_module("Tus artistas favoritos", "home/pages/YOUR_FAVORITE_ARTISTS/view-all");
+        assert_eq!(collection_view_of(&module), Some(View::Profiles));
+        let prefixed = home_module("Favorites", "/v2/home/pages/YOUR_FAVORITE_ARTISTS/view-all");
+        assert_eq!(collection_view_of(&prefixed), Some(View::Profiles));
+        assert_eq!(home_more(&catalog, module), json!(Selection::link(View::Profiles)));
+    }
+
+    #[test]
+    fn other_modules_keep_their_link() {
+        let (_folder, catalog) = offline_catalog();
+        catalog.set_collections(true);
+        let module = home_module("Recently played", "home/pages/RECENTLY_PLAYED/view-all");
+        assert_eq!(collection_view_of(&module), None);
+        let on = home_more(&catalog, module.clone());
+        catalog.set_collections(false);
+        assert_eq!(on, home_more(&catalog, module));
+        assert_eq!(on, json!("browse:home%2Fpages%2FRECENTLY_PLAYED%2Fview-all"));
+    }
+
+    #[test]
+    fn without_collections_the_link_stays() {
+        let (_folder, catalog) = offline_catalog();
+        let module = home_module("Your favorite artists", "home/pages/YOUR_FAVORITE_ARTISTS/view-all");
+        assert_eq!(home_more(&catalog, module), json!("browse:home%2Fpages%2FYOUR_FAVORITE_ARTISTS%2Fview-all"));
+    }
+
+    /// Answers a provider read the way an earlier request leaves it in the cache.
+    fn answer(catalog: &Catalog, path: &str, params: Value, value: Value) {
+        catalog.cache.get(&cache_key(&["", path, &params.to_string(), "v1"]), || Ok(value)).unwrap();
+    }
+
+    fn albums(first: u64, count: u64, total: u64) -> Value {
+        let items: Vec<Value> = (first..first + count).map(|id| json!({"id": id, "title": format!("Record {id}"), "numberOfTracks": 10})).collect();
+        json!({"items": items, "totalNumberOfItems": total})
+    }
+
+    fn tracks(first: u64, count: u64, total: u64) -> Value {
+        let items: Vec<Value> = (first..first + count).map(|id| json!({"id": id, "title": format!("Song {id}"), "isrc": format!("ISRC{id:07}"),
+            "duration": 200, "artist": {"id": 3, "name": "Artist"}})).collect();
+        json!({"items": items, "totalNumberOfItems": total})
+    }
+
+    /// Every read the page of artist 3 makes: 20 of 150 top tracks, 30 of 40
+    /// albums, both EPs and 30 of 31 appearances.
+    fn answer_artist(catalog: &Catalog) {
+        answer(catalog, "artists/3", json!({}), json!({"id": 3, "name": "Artist", "picture": "aa-bb", "mixes": {"ARTIST_MIX": "m3"}}));
+        answer(catalog, "artists/3/bio", json!({}), json!({}));
+        answer(catalog, "artists/3/links", json!({}), json!({}));
+        answer(catalog, "artists/3/toptracks", json!({"limit": 20}), tracks(1, 20, 150));
+        answer(catalog, "artists/3/albums", json!({"limit": 30, "filter": null}), albums(100, 30, 40));
+        answer(catalog, "artists/3/albums", json!({"limit": 30, "filter": "EPSANDSINGLES"}), albums(200, 2, 2));
+        answer(catalog, "artists/3/albums", json!({"limit": 30, "filter": "COMPILATIONS"}), albums(300, 30, 31));
+        answer(catalog, "artists/3/albums", json!({"limit": 1, "order": "DATE", "orderDirection": "DESC"}), json!({"items": []}));
+        answer(catalog, "artists/3/similar", json!({"limit": 20}), json!({"items": []}));
+    }
+
+    fn shelf_of<'a>(page: &'a Value, id: &str) -> &'a Value {
+        page["shelves"].as_array().unwrap().iter().find(|shelf| shelf["id"] == id).unwrap_or_else(|| panic!("the page has no {id} shelf"))
+    }
+
+    fn row_count(page: &Value) -> usize {
+        page["items"].as_array().map(Vec::len).unwrap_or(0)
+    }
+
+    #[test]
+    fn artist_more_starts_at_zero() {
+        let (_folder, catalog) = offline_catalog();
+        answer_artist(&catalog);
+        let page = catalog.artist_page("artist:3").unwrap();
+        assert_eq!(shelf_of(&page, "albums")["more"], "artist:3:albums:0");
+        assert_eq!(shelf_of(&page, "appears")["more"], "artist:3:appears:0");
+        assert!(shelf_of(&page, "singles")["more"].is_null(), "a group the shelf shows whole has nothing more");
+        answer(&catalog, "artists/3/albums", json!({"limit": 100, "offset": 0, "filter": null}), albums(100, 40, 40));
+        let all = catalog.page(&json!({"ref": "artist:3:albums:0"})).unwrap();
+        assert_eq!(all["items"][0]["ref"], shelf_of(&page, "albums")["items"][0]["ref"], "the group's page starts with the shelf's first row");
+        assert_eq!(row_count(&all), 40);
+        assert!(all["next"].is_null());
+    }
+
+    #[test]
+    fn artist_subpages_have_translated_titles() {
+        let (_folder, catalog) = offline_catalog();
+        catalog.set_locale("es");
+        answer_artist(&catalog);
+        let page = catalog.artist_page("artist:3").unwrap();
+        for (group, filter, english) in [("albums", None, "Albums"), ("singles", Some("EPSANDSINGLES"), "EPs & Singles"),
+                                         ("appears", Some("COMPILATIONS"), "Appears on")] {
+            answer(&catalog, "artists/3/albums", json!({"limit": 100, "offset": 0, "filter": filter}), albums(400, 1, 1));
+            let subpage = catalog.page(&json!({"ref": format!("artist:3:{group}:0")})).unwrap();
+            assert_eq!(subpage["title"], tr("es", english), "the {group} page");
+            assert_ne!(subpage["title"], title_case(group), "the {group} page is not titled with its raw name");
+            assert_eq!(shelf_of(&page, group)["title"], subpage["title"], "the {group} shelf and its page carry one title");
+        }
+        assert!(catalog.page(&json!({"ref": "artist:3:videos:0"})).is_err());
+    }
+
+    #[test]
+    fn top_tracks_shelf_links_to_a_full_paged_page() {
+        let (_folder, catalog) = offline_catalog();
+        answer_artist(&catalog);
+        let page = catalog.artist_page("artist:3").unwrap();
+        let top = shelf_of(&page, "tracks");
+        assert_eq!(row_count(top), 20);
+        assert_eq!(top["more"], "artist-top:3");
+        answer(&catalog, "artists/3/toptracks", json!({"limit": 100, "offset": 0}), tracks(1, 100, 150));
+        answer(&catalog, "artists/3/toptracks", json!({"limit": 100, "offset": 100}), tracks(101, 50, 150));
+        let first = catalog.page(&json!({"ref": "artist-top:3"})).unwrap();
+        assert_eq!(first["title"], tr("en_US", "Popular tracks"));
+        assert_eq!(row_count(&first), 100);
+        assert_eq!(first["items"][0]["ref"], top["items"][0]["ref"], "the page's rows are the shelf's rows");
+        assert_eq!(first["next"], "artist-top:3:100");
+        let last = catalog.page(&json!({"ref": first["next"]})).unwrap();
+        assert_eq!(row_count(&last), 50);
+        assert!(last["next"].is_null(), "nothing comes after the last page");
+        for bad in ["artist-top:3:-1", "artist-top:3:x", "artist-top:3/x", "artist-top:"] {
+            assert!(catalog.page(&json!({"ref": bad})).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn duplicate_recordings_are_folded() {
+        let rows = |third_ms: i64| vec![
+            json!({"ref": "track:1", "title": "Song", "isrc": "USAAA0000001", "duration_ms": 200_000}),
+            json!({"ref": "track:2", "title": "Song", "isrc": "USAAA0000001", "duration_ms": 200_000}),
+            json!({"ref": "track:3", "title": "SONG", "duration_ms": third_ms}),
+        ];
+        let refs = |kept: Vec<Value>| kept.iter().map(|row| row["ref"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        assert_eq!(refs(dedupe_tracks(rows(201_500))), ["track:1"]);
+        assert_eq!(refs(dedupe_tracks(rows(203_000))), ["track:1", "track:3"]);
+        let two_codes = vec![json!({"ref": "track:4", "title": "Song", "isrc": "USAAA0000001", "duration_ms": 200_000}),
+            json!({"ref": "track:5", "title": "Song", "isrc": "USBBB0000002", "duration_ms": 200_000})];
+        assert_eq!(refs(dedupe_tracks(two_codes)), ["track:4", "track:5"], "two ISRCs are two recordings");
+    }
+
+    #[test]
+    fn track_radio_falls_back_to_the_artist() {
+        let artist_of = |track: &str| -> Result<String> { Ok(if track == "7" { "3".into() } else { String::new() }) };
+        let first_of = |album: &str| -> Result<String> { Ok(if album == "4" { "7".into() } else { String::new() }) };
+        assert_eq!(radio_paths("track:7", &artist_of, &first_of).unwrap(), ["tracks/7/radio", "artists/3/radio"]);
+        assert_eq!(radio_paths("album:4", &artist_of, &first_of).unwrap(), ["tracks/7/radio", "artists/3/radio"]);
+        assert_eq!(radio_paths("artist:3", &artist_of, &first_of).unwrap(), ["artists/3/radio"]);
+        assert!(radio_paths("album:5", &artist_of, &first_of).unwrap().is_empty(), "an album without tracks has no radio");
+        let unreadable = |_: &str| -> Result<String> { Err(Failure::new("unreachable")) };
+        assert_eq!(radio_paths("track:7", &unreadable, &first_of).unwrap(), ["tracks/7/radio"], "an unread artist leaves the track's own radio");
+        for bad in ["playlist:3", "track:", "track:7/x", "artist"] {
+            assert!(radio_paths(bad, &artist_of, &first_of).is_err(), "{bad}");
+        }
+        // Through the source: an empty track radio gives way to its main artist's.
+        let (_folder, catalog) = offline_catalog();
+        answer(&catalog, "tracks/7", json!({}), json!({"id": 7, "title": "Song",
+            "artists": [{"id": 2, "name": "Guest", "type": "FEATURED"}, {"id": 3, "name": "Artist", "type": "MAIN"}]}));
+        answer(&catalog, "tracks/7/radio", json!({"limit": 100}), json!({"items": []}));
+        answer(&catalog, "artists/3/radio", json!({"limit": 100}), tracks(50, 2, 2));
+        let radio = catalog.playlist(&json!({"ref": "radio:track:7"})).unwrap();
+        assert_eq!(radio["total"], 2);
+        assert_eq!(radio["tracks"][0]["ref"], "track:50");
+    }
+
+    /// The `metadata` of playlist P in the cache, and its one track kept under the version `kept`.
+    fn answer_playlist(catalog: &Catalog, metadata: Value, kept: &str) {
+        answer(catalog, "playlists/P", json!({}), metadata);
+        let entries = vec![json!({"type": "track", "item": {"id": 7, "title": "Song", "duration": 200}})];
+        catalog.playlist_items.get(&catalog.playlist_items_key("P"), kept, || Ok(entries)).unwrap();
+    }
+
+    #[test]
+    fn a_playlist_downloads_its_tracks_again_only_when_it_changed() {
+        let (_folder, catalog) = offline_catalog();
+        let stamp = "2026-12-01T10:00:00.000+0000";
+        let metadata = json!({"uuid": "P", "title": "Mine", "lastUpdated": stamp});
+        let version = playlist_version_of(stamp, &metadata);
+        answer_playlist(&catalog, metadata, &version);
+        let page = catalog.playlist(&json!({"ref": "playlist:P"})).unwrap();
+        assert_eq!(page["total"], 1, "the kept tracks answer without the network");
+        assert!(page["tracks"][0]["ref"].as_str().unwrap().starts_with("track:7@playlist:P@entry:"));
+        let copy = || -> Result<Value> { Ok(json!([{"type": "track", "item": {"id": 7, "title": "Song", "duration": 200}}])) };
+        catalog.cache.get(&cache_key(&["", "playlist-tracks", "P", &version]), copy).unwrap();
+        catalog.forget_playlist("P");
+        assert!(catalog.playlist(&json!({"ref": "playlist:P"})).is_err(),
+            "after an own edit the tracks are downloaded again, from neither the store nor the five-minute copy");
+        catalog.cache.clear();
+        answer_playlist(&catalog, json!({"uuid": "P", "title": "Mine", "lastUpdated": "2026-12-02T10:00:00.000+0000"}), &version);
+        catalog.cache.get(&cache_key(&["", "playlist-tracks", "P", &version]), copy).unwrap();
+        assert!(catalog.playlist(&json!({"ref": "playlist:P"})).is_err(),
+            "a newer version downloads them again, even with a five-minute copy of the older one");
+    }
+
+    #[test]
+    fn a_playlist_without_a_last_update_is_kept_by_its_etag() {
+        let (_folder, catalog) = offline_catalog();
+        catalog.cache.get(&cache_key(&["", "playlist-etag", "P"]), || Ok(json!("\"v7\""))).unwrap();
+        let metadata = json!({"uuid": "P", "title": "Mine"});
+        let version = playlist_version_of("\"v7\"", &metadata);
+        answer_playlist(&catalog, metadata, &version);
+        assert_eq!(catalog.playlist(&json!({"ref": "playlist:P"})).unwrap()["total"], 1);
+    }
+
+    #[test]
+    fn a_playlist_version_follows_its_track_count_and_last_added_track() {
+        let stamp = "2026-12-01T10:00:00.000+0000";
+        let before = json!({"uuid": "P", "lastUpdated": stamp, "numberOfTracks": 1, "lastItemAddedAt": stamp});
+        let more = json!({"uuid": "P", "lastUpdated": stamp, "numberOfTracks": 2, "lastItemAddedAt": stamp});
+        let added = json!({"uuid": "P", "lastUpdated": stamp, "numberOfTracks": 1, "lastItemAddedAt": "2026-12-03T10:00:00.000+0000"});
+        assert_ne!(playlist_version_of(stamp, &before), playlist_version_of(stamp, &more));
+        assert_ne!(playlist_version_of(stamp, &before), playlist_version_of(stamp, &added));
+        assert_eq!(playlist_version_of(stamp, &before), playlist_version_of(stamp, &before.clone()));
+        assert_eq!(playlist_version_of("", &before), "", "without a last update or an ETag nothing is kept");
+
+        let (_folder, catalog) = offline_catalog();
+        answer_playlist(&catalog, before.clone(), &playlist_version_of(stamp, &before));
+        assert_eq!(catalog.playlist(&json!({"ref": "playlist:P"})).unwrap()["total"], 1);
+        catalog.cache.clear();
+        answer(&catalog, "playlists/P", json!({}), more);
+        assert!(catalog.playlist(&json!({"ref": "playlist:P"})).is_err(), "a track count that moved misses the kept tracks");
+    }
+
+    #[test]
+    fn a_kept_playlist_leaves_no_five_minute_copy() {
+        let (_folder, catalog) = offline_catalog();
+        let stamp = "2026-12-01T10:00:00.000+0000";
+        let metadata = json!({"uuid": "P", "title": "Mine", "lastUpdated": stamp, "numberOfTracks": 1});
+        let version = playlist_version_of(stamp, &metadata);
+        answer(&catalog, "playlists/P", json!({}), metadata);
+        let copy = cache_key(&["", "playlist-tracks", "P", &version]);
+        catalog.cache.get(&copy, || Ok(json!([{"type": "track", "item": {"id": 7, "title": "Song", "duration": 200}}]))).unwrap();
+        assert_eq!(catalog.playlist(&json!({"ref": "playlist:P"})).unwrap()["total"], 1, "read through the five-minute copy");
+        assert!(catalog.cache.get(&copy, || Err(Failure::new("absent"))).is_err(), "the store keeps the only copy");
+        assert_eq!(catalog.playlist(&json!({"ref": "playlist:P"})).unwrap()["total"], 1, "and answers from it");
+    }
+
+    #[test]
+    fn forgetting_every_playlist_drops_the_kept_tracks() {
+        let (_folder, catalog) = offline_catalog();
+        let stamp = "2026-12-01T10:00:00.000+0000";
+        let metadata = json!({"uuid": "P", "title": "Mine", "lastUpdated": stamp});
+        let version = playlist_version_of(stamp, &metadata);
+        answer_playlist(&catalog, metadata, &version);
+        assert!(catalog.playlist(&json!({"ref": "playlist:P"})).is_ok());
+        catalog.forget_playlists();
+        assert!(catalog.playlist(&json!({"ref": "playlist:P"})).is_err(), "a sign-out drops them");
+    }
+
+    #[test]
+    fn records_keep_the_card_image_and_name_the_header_one() {
+        let (_folder, catalog) = offline_catalog();
+        answer(&catalog, "albums/4", json!({}), json!({"id": 4, "title": "Record", "cover": "ab-cd", "numberOfTracks": 1}));
+        catalog.cache.get(&cache_key(&["", "album-tracks", "4"]), || Ok(json!([{"id": 7, "title": "Song", "duration": 200}]))).unwrap();
+        let album = catalog.album(&json!({"ref": "album:4"})).unwrap();
+        assert!(album["album"]["image"].as_str().unwrap().ends_with("/ab/cd/640x640.jpg"), "{album}");
+        assert!(album["album"]["header_image"].as_str().unwrap().ends_with("/ab/cd/1280x1280.jpg"), "{album}");
+
+        let stamp = "2026-12-01T10:00:00.000+0000";
+        let metadata = json!({"uuid": "P", "title": "Mine", "lastUpdated": stamp, "squareImage": "sq-1", "image": "re-1"});
+        answer_playlist(&catalog, metadata.clone(), &playlist_version_of(stamp, &metadata));
+        let playlist = catalog.playlist(&json!({"ref": "playlist:P"})).unwrap();
+        assert_eq!(playlist["playlist"]["image"], card(&metadata, Some("playlist"), "")["image"], "{playlist}");
+        assert!(playlist["playlist"]["header_image"].as_str().unwrap().ends_with("/sq/1/1080x1080.jpg"), "{playlist}");
+
+        let mix = json!({"id": "m1", "title": "Mix", "images": {
+            "MEDIUM": {"width": 640, "url": "https://resources.tidal.com/images/m/640x640.jpg"},
+            "LARGE": {"width": 1500, "url": "https://resources.tidal.com/images/m/1500x1500.jpg"}}});
+        answer(&catalog, "pages/mix", json!({"mixId": "m1", "deviceType": "BROWSER"}), json!({"rows": [{"modules": [{"mix": mix}]}]}));
+        catalog.cache.get(&cache_key(&["", "mix", "m1"]), || Ok(json!([]))).unwrap();
+        let opened = catalog.playlist(&json!({"ref": "mix:m1"})).unwrap();
+        assert!(opened["playlist"]["image"].as_str().unwrap().ends_with("/640x640.jpg"), "{opened}");
+        assert!(opened["playlist"]["header_image"].as_str().unwrap().ends_with("/1500x1500.jpg"), "{opened}");
+
+        // The album's own page still shows the header picture.
+        answer(&catalog, "albums/4/review", json!({}), json!({}));
+        answer(&catalog, "albums/4/similar", json!({}), json!({"items": []}));
+        let page = catalog.page(&json!({"ref": "album:4"})).unwrap();
+        assert!(page["image"].as_str().unwrap().ends_with("/ab/cd/1280x1280.jpg"), "{page}");
+    }
+
+    #[test]
+    fn the_first_radio_with_tracks_plays() {
+        let failure = |status: u16| {
+            let mut failure = Failure::new("Tidal could not complete the request.");
+            failure.status = Some(status);
+            failure
+        };
+        let paths: Vec<String> = ["a", "b", "c"].iter().map(|path| path.to_string()).collect();
+        let found = vec![json!({"ref": "track:1"})];
+        let run = |answers: Vec<Result<Vec<Value>>>| {
+            let mut answers = answers.into_iter();
+            let mut asked: Vec<String> = Vec::new();
+            let result = first_radio(&paths, &mut |path| {
+                asked.push(path.to_string());
+                answers.next().expect("an answer for each radio asked")
+            });
+            (result, asked)
+        };
+        let (result, asked) = run(vec![Err(failure(404)), Ok(found.clone())]);
+        assert_eq!((result.unwrap(), asked), (found.clone(), vec!["a".to_string(), "b".to_string()]), "a missing radio gives way");
+        let (result, asked) = run(vec![Ok(Vec::new()), Ok(found.clone())]);
+        assert_eq!((result.unwrap(), asked), (found.clone(), vec!["a".to_string(), "b".to_string()]), "an empty radio gives way");
+        let (result, asked) = run(vec![Err(failure(429)), Ok(found.clone())]);
+        assert_eq!(result.unwrap_err().status, Some(429), "a limit stops with its error");
+        assert_eq!(asked, vec!["a".to_string()]);
+        let (result, asked) = run(vec![Err(failure(404)), Ok(Vec::new()), Err(failure(404))]);
+        assert!(result.unwrap().is_empty(), "no radio with tracks is an empty radio, not a missing one");
+        assert_eq!(asked.len(), 3);
+        assert!(first_radio(&[], &mut |_| panic!("nothing to ask")).unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_album_without_tracks_offers_no_radio() {
+        let (_folder, catalog) = offline_catalog();
+        answer(&catalog, "albums/5", json!({}), json!({"id": 5, "title": "Empty", "cover": "ab-cd", "numberOfTracks": 0}));
+        catalog.cache.get(&cache_key(&["", "album-tracks", "5"]), || Ok(json!([]))).unwrap();
+        answer(&catalog, "albums/5/review", json!({}), json!({}));
+        answer(&catalog, "albums/5/similar", json!({}), json!({"items": []}));
+        let page = catalog.page(&json!({"ref": "album:5"})).unwrap();
+        let shelves = page["shelves"].as_array().unwrap();
+        assert!(!shelves.is_empty(), "{page}");
+        assert!(shelves.iter().all(|shelf| shelf["id"] != "radio"), "{page}");
+    }
+
+    #[test]
+    fn a_playlist_without_a_version_reads_as_before() {
+        let (_folder, catalog) = offline_catalog();
+        // Neither a last update nor an ETag (the offline ETag read fails): today's five-minute copy answers.
+        answer(&catalog, "playlists/P", json!({}), json!({"uuid": "P", "title": "Mine"}));
+        catalog.cache.get(&cache_key(&["", "playlist-tracks", "P"]),
+            || Ok(json!([{"type": "track", "item": {"id": 7, "title": "Song", "duration": 200}}]))).unwrap();
+        assert_eq!(catalog.playlist(&json!({"ref": "playlist:P"})).unwrap()["total"], 1);
+        catalog.cache.clear();
+        answer(&catalog, "playlists/P", json!({}), json!({"uuid": "P", "title": "Mine"}));
+        assert!(catalog.playlist(&json!({"ref": "playlist:P"})).is_err(), "the store kept nothing");
+    }
+
+    #[test]
+    fn a_playlist_too_long_to_keep_reads_as_before() {
+        let (_folder, catalog) = offline_catalog();
+        let stamp = "2026-12-01T10:00:00.000+0000";
+        let metadata = json!({"uuid": "P", "title": "Long", "lastUpdated": stamp});
+        let version = playlist_version_of(stamp, &metadata);
+        answer(&catalog, "playlists/P", json!({}), metadata.clone());
+        let entries: Vec<Value> = (0..10_001).map(|id| json!({"type": "track", "item": {"id": id, "title": "Song"}})).collect();
+        catalog.cache.get(&cache_key(&["", "playlist-tracks", "P", &version]), || Ok(Value::Array(entries))).unwrap();
+        for _ in 0..2 {
+            assert_eq!(catalog.playlist(&json!({"ref": "playlist:P"})).unwrap()["total"], 10_001, "the five-minute copy answers");
+        }
+        catalog.cache.clear();
+        answer(&catalog, "playlists/P", json!({}), metadata);
+        assert!(catalog.playlist(&json!({"ref": "playlist:P"})).is_err(), "the store did not keep it");
+    }
+
+    #[test]
+    fn an_album_page_offers_its_radio_button() {
+        let (_folder, catalog) = offline_catalog();
+        answer(&catalog, "albums/4", json!({}), json!({"id": 4, "title": "Record", "cover": "ab-cd", "numberOfTracks": 1,
+            "artists": [{"id": 3, "name": "Artist", "type": "MAIN"}]}));
+        catalog.cache.get(&cache_key(&["", "album-tracks", "4"]), || Ok(json!([{"id": 7, "title": "Song", "duration": 200}]))).unwrap();
+        answer(&catalog, "albums/4/review", json!({}), json!({}));
+        answer(&catalog, "albums/4/similar", json!({}), json!({"items": []}));
+        let page = catalog.page(&json!({"ref": "album:4"})).unwrap();
+        let radios: Vec<&Value> = page["shelves"].as_array().unwrap().iter()
+            .filter(|shelf| shelf["items"].as_array().is_some_and(|items| items.len() == 1 && items[0]["ref"] == "radio:album:4")).collect();
+        assert_eq!(radios.len(), 1, "one shelf holds only the album's radio");
+        assert_eq!(radios[0]["items"][0]["kind"], "playlist");
+        // The radio it opens plays its first track's radio.
+        answer(&catalog, "tracks/7", json!({}), json!({"id": 7, "title": "Song", "artist": {"id": 3, "name": "Artist"}}));
+        answer(&catalog, "tracks/7/radio", json!({"limit": 100}), tracks(60, 3, 3));
+        let radio = catalog.playlist(&json!({"ref": "radio:album:4"})).unwrap();
+        assert_eq!(radio["playlist"]["ref"], "radio:album:4");
+        assert_eq!(radio["total"], 3);
     }
 }
