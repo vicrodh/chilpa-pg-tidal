@@ -52,6 +52,11 @@ impl Service {
     }
 
     pub fn handle(&self, method: &str, params: &Value) -> Result<Value> {
+        // A stream already resolved is read as its port serves it: without a
+        // token and without waiting for a sign-in, which a player cannot do.
+        if method == "stream.read" {
+            return self.streams.read(params);
+        }
         // Signing in or out waits for running calls and holds new ones. Asking
         // whether a code was approved can take seconds, so it does not.
         let polling = method == "settings.submit" && str_at(params, "action") == "poll";
@@ -247,7 +252,7 @@ fn capabilities(features: &Value, locale: &str) -> Value {
         "navigation": {"discover": "Music", "library": "Collection", "albums": "Albums"},
         "library": ["albums", "tracks", "artists", "playlists"], "pages": true, "genre_discovery": 1,
         "playlist_edit": true, "track_quality": true, "search": true, "scene_search_limit": 1000,
-        "resolve": true, "favorites": true, "playback_events": 1, "track_lyrics": 1});
+        "resolve": true, "favorites": true, "playback_events": 1, "track_lyrics": 1, "stream_read": 1});
     if collection_pages(features) {
         capabilities["source_navigation"] = Library::navigation(locale);
     }
@@ -315,6 +320,37 @@ mod capability_tests {
         assert_eq!(new["source_navigation"], Library::navigation("en"));
         assert_eq!(new["navigation"], today, "the sections the tree does not replace keep their names");
         assert_eq!(new["library"], json!(["albums", "tracks", "artists", "playlists"]));
+    }
+
+    #[test]
+    fn every_host_is_told_streams_can_be_read_through_the_channel() {
+        for features in [json!({}), Value::Null, json!({"stream_read": 1})] {
+            assert_eq!(capabilities(&features, "en")["stream_read"], 1, "{features}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod stream_read_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn a_stream_read_does_not_wait_for_a_sign_in() {
+        let folder = tempfile::tempdir().unwrap();
+        let service = Arc::new(Service::new(folder.path()).unwrap());
+        let signing_in = service.gate.write().unwrap();
+        let (answered, answer) = std::sync::mpsc::channel();
+        let reading = service.clone();
+        let reader = std::thread::spawn(move || {
+            let params = json!({"url": "http://127.0.0.1:1/unknown", "offset": 0, "length": 10});
+            let _ = answered.send(reading.handle("stream.read", &params).map_err(|failure| failure.status));
+        });
+        let read = answer.recv_timeout(Duration::from_secs(5));
+        drop(signing_in);
+        reader.join().unwrap();
+        assert_eq!(read.expect("answered while the sign-in held every other call").unwrap_err(), Some(404));
+        service.close();
     }
 }
 

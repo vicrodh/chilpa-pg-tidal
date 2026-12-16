@@ -4,10 +4,19 @@ use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
+use std::thread::JoinHandle;
 use tidal_plugin::service::Service;
 
 const WORKERS: usize = 8;
 const IN_FLIGHT: usize = 32;
+/// Requests read and not yet started, past those in flight: the host's own
+/// queue of lines for a plugin holds as many. A request past them is
+/// answered busy at once, so reading the input never stops.
+const BACKLOG: usize = 256;
+/// `stream.read` runs on workers of its own: a player waits on it, and it
+/// never queues behind catalog calls.
+const STREAM_WORKERS: usize = 4;
+const STREAM_BACKLOG: usize = 16;
 const MAX_LINE: usize = 4 * 1024 * 1024;
 
 struct Slots {
@@ -44,6 +53,81 @@ fn folders(params: &Value) -> Result<PathBuf, String> {
     };
     folder("cache_dir", "CHILPA_PLUGIN_CACHE_DIR")?;
     folder("data_dir", "CHILPA_PLUGIN_DATA_DIR")
+}
+
+type Handler = Arc<dyn Fn(&Value) + Send + Sync>;
+
+fn method(message: &Value) -> Option<&str> {
+    message.get("method").and_then(Value::as_str)
+}
+
+/// The two queues requests run from, each with its own threads.
+struct Lanes {
+    general: mpsc::SyncSender<Value>,
+    stream: mpsc::SyncSender<Value>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl Lanes {
+    fn start(handle: Handler) -> Lanes {
+        let spawn = |name: String, work: Box<dyn FnOnce() + Send>| std::thread::Builder::new().name(name).spawn(work).expect("worker threads start");
+        let slots = Arc::new(Slots { used: Mutex::new(0), freed: Condvar::new() });
+        let (admitted, running) = mpsc::channel::<Value>();
+        let running = Arc::new(Mutex::new(running));
+        let mut threads: Vec<_> = (0..WORKERS).map(|index| {
+            let (handle, slots, running) = (handle.clone(), slots.clone(), running.clone());
+            spawn(format!("rpc-{index}"), Box::new(move || loop {
+                let next = running.lock().unwrap().recv();
+                let Ok(message) = next else { return };
+                handle(&message);
+                slots.release();
+            }))
+        }).collect();
+        // Admits a request once fewer than IN_FLIGHT run, off the reading thread.
+        let (general, intake) = mpsc::sync_channel::<Value>(BACKLOG);
+        let admitting = handle.clone();
+        threads.push(spawn("rpc-admit".into(), Box::new(move || {
+            for message in intake {
+                slots.acquire();
+                // Playback events keep their order: they run as they arrive.
+                if method(&message) == Some("playback.event") {
+                    admitting(&message);
+                    slots.release();
+                } else if admitted.send(message).is_err() {
+                    slots.release();
+                    return;
+                }
+            }
+        })));
+        let (stream, reads) = mpsc::sync_channel::<Value>(STREAM_BACKLOG);
+        let reads = Arc::new(Mutex::new(reads));
+        threads.extend((0..STREAM_WORKERS).map(|index| {
+            let (handle, reads) = (handle.clone(), reads.clone());
+            spawn(format!("stream-{index}"), Box::new(move || loop {
+                let next = reads.lock().unwrap().recv();
+                let Ok(message) = next else { return };
+                handle(&message);
+            }))
+        }));
+        Lanes { general, stream, threads }
+    }
+
+    /// Queues a request in its lane without waiting. A full lane hands it back.
+    fn submit(&self, message: Value) -> std::result::Result<(), Value> {
+        let lane = if method(&message) == Some("stream.read") { &self.stream } else { &self.general };
+        lane.try_send(message).map_err(|refused| match refused {
+            mpsc::TrySendError::Full(message) | mpsc::TrySendError::Disconnected(message) => message,
+        })
+    }
+
+    /// Runs what is queued, then ends the threads.
+    fn finish(self) {
+        let Lanes { general, stream, threads } = self;
+        drop((general, stream));
+        for thread in threads {
+            let _ = thread.join();
+        }
+    }
 }
 
 fn reply_error(output: &Mutex<std::io::Stdout>, message: &Value, code: i64, text: &str) {
@@ -116,18 +200,10 @@ fn call(service: &Service, output: &Mutex<std::io::Stdout>, message: &Value) {
 fn main() {
     let started = Arc::new(OnceLock::<(PathBuf, Service)>::new());
     let output = Arc::new(Mutex::new(std::io::stdout()));
-    let slots = Arc::new(Slots { used: Mutex::new(0), freed: Condvar::new() });
-    let (sender, receiver) = mpsc::channel::<Value>();
-    let receiver = Arc::new(Mutex::new(receiver));
-    let workers: Vec<_> = (0..WORKERS).map(|index| {
-        let (started, output, slots, receiver) = (started.clone(), output.clone(), slots.clone(), receiver.clone());
-        std::thread::Builder::new().name(format!("rpc-{index}")).spawn(move || loop {
-            let next = receiver.lock().unwrap().recv();
-            let Ok(message) = next else { return };
-            dispatch(&started, &output, &message);
-            slots.release();
-        }).expect("worker threads start")
-    }).collect();
+    let lanes = {
+        let (started, output) = (started.clone(), output.clone());
+        Lanes::start(Arc::new(move |message: &Value| dispatch(&started, &output, message)))
+    };
     let stdin = std::io::stdin();
     let mut reader = stdin.lock();
     let mut line = Vec::new();
@@ -144,26 +220,82 @@ fn main() {
         if !message.is_object() {
             continue;
         }
-        let method = message.get("method").and_then(Value::as_str);
-        if method == Some("initialize") {
+        if method(&message) == Some("initialize") {
             initialize(&started, &output, &message);
             continue;
         }
-        slots.acquire();
-        // Playback events keep their order: they run as they arrive.
-        if method == Some("playback.event") {
-            dispatch(&started, &output, &message);
-            slots.release();
-        } else if sender.send(message).is_err() {
-            slots.release();
-            break;
+        if let Err(message) = lanes.submit(message) {
+            eprintln!("The plugin is busy: {} was refused.", method(&message).unwrap_or("a request"));
+            reply_error(&output, &message, -32000, "The plugin is busy. Try again.");
         }
     }
-    drop(sender);
-    for worker in workers {
-        let _ = worker.join();
-    }
+    lanes.finish();
     if let Some((_, service)) = started.get() {
         service.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// A handler whose general calls wait until `open`, and that says what ran.
+    fn held() -> (Handler, Arc<(Mutex<bool>, Condvar)>, mpsc::Receiver<Value>) {
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let (ran, runs) = mpsc::channel();
+        let ran = Mutex::new(ran);
+        let waiting = gate.clone();
+        let handle: Handler = Arc::new(move |message: &Value| {
+            if method(message) != Some("stream.read") {
+                let (open, opened) = &*waiting;
+                let mut open = open.lock().unwrap();
+                while !*open {
+                    open = opened.wait(open).unwrap();
+                }
+            }
+            let _ = ran.lock().unwrap().send(message["id"].clone());
+        });
+        (handle, gate, runs)
+    }
+
+    fn open(gate: &(Mutex<bool>, Condvar)) {
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+    }
+
+    #[test]
+    fn a_stream_read_runs_while_catalog_calls_hold_every_worker() {
+        let (handle, gate, runs) = held();
+        let lanes = Lanes::start(handle);
+        let slow = IN_FLIGHT + 12;
+        for id in 0..slow {
+            lanes.submit(json!({"id": id, "method": "page.get"})).unwrap();
+        }
+        lanes.submit(json!({"id": "read", "method": "stream.read"})).unwrap();
+        assert_eq!(runs.recv_timeout(Duration::from_secs(5)).unwrap(), "read");
+        open(&gate);
+        for _ in 0..slow {
+            assert!(runs.recv_timeout(Duration::from_secs(5)).unwrap().is_u64());
+        }
+        lanes.finish();
+    }
+
+    #[test]
+    fn a_full_lane_hands_a_request_back_and_a_stream_read_still_runs() {
+        let (handle, gate, runs) = held();
+        let lanes = Lanes::start(handle);
+        // In flight, the one waiting to be admitted, and the backlog.
+        let room = IN_FLIGHT + 1 + BACKLOG;
+        let refused: Vec<_> = (0..=room).filter_map(|id| lanes.submit(json!({"id": id, "method": "page.get"})).err()).collect();
+        assert!(!refused.is_empty() && refused.len() <= 1 + IN_FLIGHT + 1, "{}", refused.len());
+        assert!(refused.iter().all(|message| message["method"] == "page.get" && message["id"].is_u64()), "handed back whole");
+        lanes.submit(json!({"id": "read", "method": "stream.read"})).unwrap();
+        assert_eq!(runs.recv_timeout(Duration::from_secs(5)).unwrap(), "read");
+        open(&gate);
+        for _ in 0..=room - refused.len() {
+            runs.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+        lanes.finish();
     }
 }
