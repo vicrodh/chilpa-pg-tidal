@@ -299,9 +299,13 @@ impl Catalog {
             }
             card(&track, Some("track"), "")
         }).collect();
-        let rows = track_context(rows, &format!("album:{key}"));
+        let mut album_card = record_card(&raw, "album", "");
+        let mut rows = track_context(rows, &format!("album:{key}"));
+        if let Some(credits) = &self.credits {
+            credits.enrich_album(&key, &mut album_card, &mut rows, &user);
+        }
         let total = rows.len();
-        Ok(json!({"album": record_card(&raw, "album", ""), "tracks": rows, "total": total}))
+        Ok(json!({"album": album_card, "tracks": rows, "total": total}))
     }
 
     pub fn artist(&self, params: &Value) -> Result<Value> {
