@@ -25,6 +25,10 @@ pub fn service_id(value: &Value) -> String {
     if !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()) { text } else { String::new() }
 }
 
+fn is_placeholder_composer(name: &str) -> bool {
+    matches!(name.trim().to_ascii_lowercase().as_str(), "not applicable" | "n/a")
+}
+
 /// A credits page as composer names per track, the next offset and the total.
 pub fn parse_page(raw: &Value, offset: i64) -> std::result::Result<(Vec<(String, Vec<String>)>, i64, i64), &'static str> {
     let rows = raw.get("items").and_then(Value::as_array).ok_or("Invalid credits page.")?;
@@ -51,7 +55,7 @@ pub fn parse_page(raw: &Value, offset: i64) -> std::result::Result<(Vec<(String,
             let composer = role.to_lowercase().contains("composer");
             for contributor in contributors {
                 let name = contributor.get("name").and_then(Value::as_str).ok_or("Invalid contributor.")?.trim();
-                if composer && !name.is_empty() && !names.iter().any(|known| known == name) {
+                if composer && !name.is_empty() && !is_placeholder_composer(name) && !names.iter().any(|known| known == name) {
                     names.push(name.to_string());
                 }
             }
@@ -109,7 +113,15 @@ fn answer(entry: &Option<Value>, track: &str, now: f64) -> Option<Vec<String>> {
     let entry = entry.as_ref()?;
     if finite(at(at(entry, "expires"), track)).unwrap_or(0.0) > now {
         if let Some(names) = at(at(entry, "tracks"), track).as_array() {
-            return Some(names.iter().filter_map(Value::as_str).map(str::to_string).collect());
+            return Some(
+                names
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty() && !is_placeholder_composer(name))
+                    .map(str::to_string)
+                    .collect(),
+            );
         }
         return None;
     }
@@ -131,8 +143,8 @@ fn album_answered(entry: &Option<Value>, now: f64) -> Option<Vec<String>> {
     let mut names: Vec<String> = Vec::new();
     for (key, values) in at(entry, "tracks").as_object().into_iter().flatten() {
         if finite(at(at(entry, "expires"), key)).unwrap_or(0.0) > now {
-            for name in values.as_array().into_iter().flatten().filter_map(Value::as_str) {
-                if !names.iter().any(|known| known == name) {
+            for name in values.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::trim) {
+                if !name.is_empty() && !is_placeholder_composer(name) && !names.iter().any(|known| known == name) {
                     names.push(name.to_string());
                 }
             }
@@ -705,5 +717,28 @@ mod tests {
         assert_eq!(diagnostic["track_credits"]["outcome"], json!("ok"));
         assert_eq!(diagnostic["track_credits"]["cached"], json!(1));
         assert_eq!(diagnostic["track_credits"]["with_data"], json!(1));
+    }
+
+    #[test]
+    fn placeholder_composers_are_filtered_on_parse_and_cached_reads() {
+        let raw = json!({"totalNumberOfItems": 1, "items": [
+            {"type": "track", "item": {"id": 1}, "credits": [
+                {"type": "Composer", "contributors": [{"name": "Not Applicable"}, {"name": "N/A"}, {"name": "Gustav Mahler"}]}
+            ]}
+        ]});
+        let (tracks, _, _) = parse_page(&raw, 0).unwrap();
+        assert_eq!(tracks, vec![("1".to_string(), vec!["Gustav Mahler".to_string()])]);
+
+        let current = now();
+        let cached = Some(json!({
+            "tracks": {"1": ["Not Applicable", "n/a", "Gustav Mahler"]},
+            "expires": {"1": current + FOUND_TTL},
+            "offset": 1,
+            "total": 1,
+            "checked_at": current,
+            "seen": ["1"]
+        }));
+        assert_eq!(answer(&cached, "1", current), Some(vec!["Gustav Mahler".to_string()]));
+        assert_eq!(album_answered(&cached, current), Some(vec!["Gustav Mahler".to_string()]));
     }
 }
