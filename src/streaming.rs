@@ -24,6 +24,10 @@ use std::time::{Duration, Instant};
 
 const CACHE_BYTES: usize = 64 * 1024 * 1024;
 const WINDOW: u64 = 512 * 1024;
+/// The most bytes one `stream.read` returns.
+const READ_MAX: u64 = 1024 * 1024;
+/// What a served stream is, over HTTP and through `stream.read`.
+const CONTENT_TYPE: &str = "audio/wav";
 
 pub fn stream_url(address: &str) -> Result<String> {
     let unsupported = || Failure::new("Tidal returned an unsupported streaming address.");
@@ -253,9 +257,20 @@ impl Dash {
         if declared_bits != bits || declared_rate != found.rate || !(1..=8).contains(&channels) {
             return Err(Failure::new("The FLAC fragment does not match its sample timeline."));
         }
-        let mut starts = Vec::with_capacity(found.segments.len());
+        let asset = Dash::build(http, found.rate, bits, channels, init, found.segments)?;
+        // A stream whose first fragment cannot be read fails here, where the
+        // host expects it, not halfway through its first read.
+        asset.segment(0)?;
+        asset.prefetch(1);
+        Ok(asset)
+    }
+
+    /// The virtual WAV over a checked fragment timeline; nothing is read yet.
+    fn build(http: reqwest::blocking::Client, rate: u32, bits: u32, channels: usize, init: Vec<u8>, segments: Vec<(String, u64)>)
+        -> Result<Arc<Dash>> {
+        let mut starts = Vec::with_capacity(segments.len());
         let mut samples = 0u64;
-        for (_, frames) in &found.segments {
+        for (_, frames) in &segments {
             starts.push(samples);
             samples += frames;
         }
@@ -271,19 +286,14 @@ impl Dash {
         header.extend_from_slice(&16u32.to_le_bytes());
         header.extend_from_slice(&1u16.to_le_bytes());
         header.extend_from_slice(&(channels as u16).to_le_bytes());
-        header.extend_from_slice(&found.rate.to_le_bytes());
-        header.extend_from_slice(&((u64::from(found.rate) * width) as u32).to_le_bytes());
+        header.extend_from_slice(&rate.to_le_bytes());
+        header.extend_from_slice(&((u64::from(rate) * width) as u32).to_le_bytes());
         header.extend_from_slice(&(width as u16).to_le_bytes());
         header.extend_from_slice(&(bits as u16).to_le_bytes());
         header.extend_from_slice(b"data");
         header.extend_from_slice(&(size as u32).to_le_bytes());
-        let asset = Arc::new(Dash { http, rate: found.rate, bits, channels, init, segments: found.segments, starts, width, header,
-            length: 44 + size, state: Mutex::new(Segments { cache: HashMap::new(), order: VecDeque::new(), flights: HashMap::new() }) });
-        // A stream whose first fragment cannot be read fails here, where the
-        // host expects it, not halfway through its first read.
-        asset.segment(0)?;
-        asset.prefetch(1);
-        Ok(asset)
+        Ok(Arc::new(Dash { http, rate, bits, channels, init, segments, starts, width, header,
+            length: 44 + size, state: Mutex::new(Segments { cache: HashMap::new(), order: VecDeque::new(), flights: HashMap::new() }) }))
     }
 
     fn decode(&self, index: usize) -> Result<Vec<u8>> {
@@ -477,6 +487,40 @@ impl Streams {
         }
         Ok(result)
     }
+
+    /// `stream.read`: bytes of a stream `resolve` serves on the loopback, for
+    /// a host that cannot connect to that port. `url` is the address exactly
+    /// as resolved; at most [`READ_MAX`] bytes from `offset`, the same bytes
+    /// an HTTP range of it carries. A stream this process no longer serves is
+    /// status 404; a fragment that cannot be read is a plain failure, as the
+    /// server then closes the connection without an answer.
+    pub fn read(&self, params: &Value) -> Result<Value> {
+        let (Some(offset), Some(length)) = (at(params, "offset").as_u64(), at(params, "length").as_u64()) else {
+            return Err(Failure::invalid("stream.read needs a whole offset and length."));
+        };
+        if length > READ_MAX {
+            return Err(Failure::invalid(format!("stream.read returns at most {READ_MAX} bytes.")));
+        }
+        let gone = || {
+            let mut gone = Failure::new("This stream is no longer available. Play the track again.");
+            gone.status = Some(404);
+            gone
+        };
+        let served = format!("http://127.0.0.1:{}/", self.port);
+        let ticket = str_at(params, "url").strip_prefix(served.as_str()).ok_or_else(gone)?;
+        let asset = find_asset(&self.assets, ticket).ok_or_else(gone)?;
+        let end = offset.saturating_add(length).min(asset.length);
+        let data = if offset < end {
+            asset.read(offset, end).map_err(|mut failure| {
+                failure.status = None;
+                failure
+            })?
+        } else {
+            Vec::new()
+        };
+        Ok(json!({"total": asset.length, "type": CONTENT_TYPE,
+            "data": base64::engine::general_purpose::STANDARD.encode(data)}))
+    }
 }
 
 /// A returned URL remains usable across range reads and pauses. I evict
@@ -563,7 +607,7 @@ fn serve(stream: TcpStream, assets: &Mutex<Assets>) {
         let first_end = end.min(start + WINDOW);
         let first = if head { Ok(Vec::new()) } else { asset.read(start, first_end) };
         let Ok(first) = first else { return };
-        let mut response = format!("HTTP/1.1 {}\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\n",
+        let mut response = format!("HTTP/1.1 {}\r\nContent-Type: {CONTENT_TYPE}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\n",
             if range.is_some() { "206 Partial Content" } else { "200 OK" }, end - start);
         if range.is_some() {
             response.push_str(&format!("Content-Range: bytes {start}-{}/{}\r\n", end - 1, asset.length));
@@ -629,5 +673,127 @@ mod tests {
         assert_eq!(found.segments.iter().map(|s| s.1).collect::<Vec<_>>(), vec![176128, 176128, 1000]);
         assert_eq!(found.segments[2].0, "https://sp-ad-fa.audio.tidal.com/3.mp4");
         assert!(dash(br#"<MPD><ContentProtection/></MPD>"#, None, Some(16), true).is_err());
+    }
+
+    use std::io::Read;
+
+    /// Frames per fragment of the served test stream, 16-bit stereo.
+    const FRAMES: [u64; 3] = [1000, 1000, 357];
+
+    fn streams(folder: &std::path::Path) -> Streams {
+        let client = Arc::new(Client::new(folder));
+        Streams::new(client.clone(), Arc::new(Account::new(client, folder))).unwrap()
+    }
+
+    /// A stream served as `resolve` serves one, its fragments already decoded
+    /// except those in `unread`: nothing is fetched, and an unread fragment
+    /// fails at once (its address is refused before any connection).
+    fn served(streams: &Streams, unread: &[usize]) -> (String, Arc<Dash>) {
+        let segments = FRAMES.iter().enumerate().map(|(index, frames)| (format!("http://fragments.invalid/{index}"), *frames)).collect();
+        let asset = Dash::build(crate::client::http_client(), 44100, 16, 2, Vec::new(), segments).unwrap();
+        {
+            let mut state = asset.state.lock().unwrap();
+            for (index, frames) in FRAMES.iter().enumerate().filter(|(index, _)| !unread.contains(index)) {
+                let pcm = (0..frames * 4).map(|byte| (byte as usize * 7 + index * 13) as u8).collect::<Vec<u8>>();
+                state.cache.insert(index, Arc::new(pcm));
+                state.order.push_back(index);
+            }
+        }
+        let ticket = token_urlsafe(32);
+        streams.assets.lock().unwrap().entries.push((ticket.clone(), Instant::now(), asset.clone()));
+        (format!("http://127.0.0.1:{}/{ticket}", streams.port), asset)
+    }
+
+    /// Everything the server sends for one request.
+    fn fetched(url: &str, range: Option<&str>) -> Vec<u8> {
+        let (host, path) = url.strip_prefix("http://").unwrap().split_once('/').unwrap();
+        let mut connection = TcpStream::connect(host).unwrap();
+        connection.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let range = range.map(|range| format!("Range: {range}\r\n")).unwrap_or_default();
+        write!(connection, "GET /{path} HTTP/1.1\r\nHost: {host}\r\n{range}Connection: close\r\n\r\n").unwrap();
+        let mut out = Vec::new();
+        let _ = connection.read_to_end(&mut out);
+        out
+    }
+
+    fn split(out: &[u8]) -> (String, Vec<u8>) {
+        let at = out.windows(4).position(|window| window == b"\r\n\r\n").expect("an answer");
+        (String::from_utf8(out[..at].to_vec()).unwrap(), out[at + 4..].to_vec())
+    }
+
+    /// What `stream.read` returns: the stream's length and the bytes.
+    fn read(streams: &Streams, url: &str, offset: u64, length: u64) -> Result<(u64, Vec<u8>)> {
+        let answer = streams.read(&json!({"url": url, "offset": offset, "length": length}))?;
+        assert_eq!(answer["type"], CONTENT_TYPE);
+        let data = base64::engine::general_purpose::STANDARD.decode(answer["data"].as_str().unwrap()).unwrap();
+        Ok((answer["total"].as_u64().unwrap(), data))
+    }
+
+    #[test]
+    fn stream_read_returns_the_bytes_the_server_sends() {
+        let folder = tempfile::tempdir().unwrap();
+        let streams = streams(folder.path());
+        let (url, asset) = served(&streams, &[]);
+        let total = asset.length;
+        assert_eq!(total, 44 + FRAMES.iter().sum::<u64>() * 4);
+        let (head, whole) = split(&fetched(&url, None));
+        assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+        assert_eq!((whole.len() as u64, &whole[..4]), (total, &b"RIFF"[..]));
+
+        let mut pieced = Vec::new();
+        while (pieced.len() as u64) < total {
+            let offset = pieced.len() as u64;
+            let (length, data) = read(&streams, &url, offset, 1000).unwrap();
+            assert_eq!((length, data.len() as u64), (total, 1000u64.min(total - offset)));
+            pieced.extend(data);
+        }
+        assert!(pieced == whole, "read in pieces across the header and every fragment, the same bytes");
+
+        for (first, last) in [(0, 43), (40, 4100), (4043, 4044), (total - 5, total - 1)] {
+            let (head, body) = split(&fetched(&url, Some(&format!("bytes={first}-{last}"))));
+            assert!(head.contains(&format!("Content-Range: bytes {first}-{last}/{total}")), "{head}");
+            assert_eq!(read(&streams, &url, first, last + 1 - first).unwrap().1, body, "{first}-{last}");
+        }
+        assert_eq!(read(&streams, &url, total - 3, 100).unwrap().1, whole[whole.len() - 3..], "cut at the end, as a range is");
+        assert_eq!(read(&streams, &url, 0, READ_MAX).unwrap().1, whole, "the most it returns");
+        for offset in [total, total + 50] {
+            assert_eq!(read(&streams, &url, offset, 10).unwrap(), (total, Vec::new()), "nothing past the end");
+        }
+        streams.close();
+    }
+
+    #[test]
+    fn stream_read_refuses_what_the_server_would_not_serve() {
+        let folder = tempfile::tempdir().unwrap();
+        let streams = streams(folder.path());
+        let (url, _) = served(&streams, &[]);
+        let refused = |params: Value| streams.read(&params).map(|_| ()).unwrap_err();
+        let elsewhere = url.replace(&format!(":{}/", streams.port), ":1/");
+        for other in [format!("{url}x"), elsewhere, "https://example.org/x".into(), String::new()] {
+            let gone = refused(json!({"url": other, "offset": 0, "length": 10}));
+            assert_eq!((gone.code, gone.status), (-32000, Some(404)), "{other}");
+        }
+        for params in [json!({"url": url, "offset": 0, "length": READ_MAX + 1}), json!({"url": url, "length": 10}),
+                       json!({"url": url, "offset": -1, "length": 10}), json!({"url": url, "offset": 0, "length": "10"})] {
+            let invalid = refused(params.clone());
+            assert_eq!((invalid.code, invalid.status), (-32602, None), "{params}");
+        }
+        streams.clear();
+        assert_eq!(refused(json!({"url": url, "offset": 0, "length": 10})).status, Some(404), "a cleared stream is gone");
+        assert!(split(&fetched(&url, Some("bytes=0-9"))).0.starts_with("HTTP/1.1 404 Not Found"), "as over HTTP");
+        streams.close();
+    }
+
+    #[test]
+    fn a_fragment_that_cannot_be_read_fails_without_a_status_as_the_server_answers_nothing() {
+        let folder = tempfile::tempdir().unwrap();
+        let streams = streams(folder.path());
+        let (url, _) = served(&streams, &[1]);
+        let second = 44 + FRAMES[0] * 4;
+        assert_eq!(read(&streams, &url, 0, 100).unwrap().1.len(), 100, "the first fragment still reads");
+        let failed = read(&streams, &url, second - 10, 100).unwrap_err();
+        assert_eq!((failed.code, failed.status), (-32000, None));
+        assert!(fetched(&url, Some(&format!("bytes={}-{}", second - 10, second + 89))).is_empty());
+        streams.close();
     }
 }
