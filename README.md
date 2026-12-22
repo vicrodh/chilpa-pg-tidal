@@ -1,7 +1,12 @@
 # Tidal for Chilpa
 
-Version 0.3.0 works with Chilpa 0.1.3 and later; deleting a playlist folder
-from Chilpa needs Chilpa 0.1.5. Packages exist for Linux
+Version 0.3.1 works with Chilpa 0.1.3 and later; deleting a playlist folder
+from Chilpa needs Chilpa 0.1.5. On Windows, the tracks this plugin assembles
+itself (Max, and any FLAC that Tidal serves as DASH) need a Chilpa later than
+0.1.5, which reads them through the plugin's channel (`stream.read`). Chilpa
+0.1.5 and earlier cannot reach them there and report that the server took too
+long; choose FLAC or AAC in the settings instead. On Linux and macOS every
+quality plays with or without `stream.read`. Packages exist for Linux
 (x86_64 and arm64), macOS (Apple Silicon and Intel) and Windows (x86_64); the
 Windows package needs Chilpa 0.1.4 or later. Each package is loaded in the
 released Chilpa 0.1.4 on its own platform before it ships.
@@ -124,7 +129,7 @@ keeping the artist name paired with its navigation reference.
 
 ```sh
 python3 tools/build-native
-python3 tools/smoke-native dist/0.2.1-x86_64-unknown-linux-gnu
+python3 tools/smoke-native dist/0.3.1-x86_64-unknown-linux-gnu
 ```
 
 The published Linux package is built on Debian 12, so it needs glibc 2.36 or
@@ -168,11 +173,13 @@ differ in this version.
 
 GitHub Actions runs tests and packages this branch on pull requests and pushes
 to main. Download the ZIP, SHA-256 and archive-check report from the successful
-run's artifacts. These are test artifacts retained for 30 days, not releases;
-the workflow does not publish a release or update a plugin catalog.
+run's artifacts. These are test artifacts retained for 30 days, not releases.
+A version tag gathers every platform's package into a draft release, published
+by hand; the workflow never updates a plugin catalog.
 
 CI checks do not replace installation of the exact ZIP in a compatible native
 and Flatpak host. A build does not establish live account playback or physical
 audio output. Release validation remains separate.
 
-CI packages Linux x86_64 on Debian 12 and macOS Apple Silicon.
+CI packages Linux x86_64 and arm64 on Debian 12, macOS Apple Silicon and Intel,
+and Windows x86_64.
