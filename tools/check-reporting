@@ -113,12 +113,12 @@ def main():
             assert len(ids_requests()) == 1, "catalog reads must share one favorite membership request"
             assert "result" in process.call("favorites.set", {"ref": "track:101", "on": False})
             assert process.call("track.get", {"ref": "track:101"})["result"]["track"]["favorite"] is False
-            assert len(ids_requests()) == 2, "a favorite write must invalidate the shared snapshot"
+            assert len(ids_requests()) == 1, "a favorite write must update the shared snapshot in place"
             mode["favorites"] = "invalid"
             unknown = process.call("track.get", {"ref": "track:101", "refresh": True})["result"]["track"]
             assert "favorite" not in unknown, "malformed membership must remain unknown"
             process.call("track.get", {"ref": "track:102"})
-            assert len(ids_requests()) == 3, "failed membership must honor its retry cooldown"
+            assert len(ids_requests()) == 2, "failed membership must honor its retry cooldown"
             mode["favorites"] = "ok"
             assert process.call("track.get", {"ref": "track:100", "refresh": True})["result"]["track"]["favorite"] is True
             choices = process.call("page.get", {"ref": "discover:recommendations"})["result"]
@@ -190,7 +190,7 @@ def main():
             assert not process.close()
             process = None
             print("Metadata and reporting passed: AI true/false/unknown, primary artist, container origins, "
-                  "shared favorite IDs, mutation invalidation, malformed membership cooldown, playlist recommendations, "
+                  "shared favorite IDs, mutations in place, malformed membership cooldown, playlist recommendations, "
                   "pagination, video filtering, duplicate suppression, empty/error recommendations, "
                   "preload, per-entry ACK, durable retry, token refresh, restart and duplicate delivery.")
     finally:

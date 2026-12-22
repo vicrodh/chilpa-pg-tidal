@@ -73,8 +73,8 @@ playlist membership, shared across concurrent reads. One account snapshot
 retains at most 100,000 IDs and is valid for 60 seconds, then replaced on the
 next read. It is fetched on demand without a worker or polling. The optional request has a two-second budget. A failed or
 malformed snapshot leaves membership unknown and waits 15 seconds before
-retrying. Explicit refresh, account changes, sign-out and mutations invalidate
-the snapshot; the normal paginated library listings still supply full metadata.
+retrying. Explicit refresh, account changes and sign-out invalidate the
+snapshot, and a favorite change updates it in place; the normal paginated library listings still supply full metadata.
 
 Choose Max, FLAC or AAC in the settings. The actual resolution comes from each
 stream. For clear FLAC DASH, the plugin serves the original integer samples as
@@ -163,7 +163,7 @@ interpreter with the Python plugin's requirements and
 delivery against the local fake service, including an incorrect HTTP 200
 acknowledgement, token refresh, restart and duplicate events. Build that test
 binary with `--features mock-endpoints`; never package that feature. The
-fixture also covers shared favorite membership, invalidation, malformed
+fixture also covers shared favorite membership, updates in place, malformed
 responses, recommendations pagination, duplicate/video filtering and errors.
 The historical Python differential harness expects the earlier behavior; the AI
 field, contextual references, reporting status and event envelope intentionally
