@@ -79,13 +79,16 @@ while the current one plays. Provider normalization uses Chilpa's single gain
 stage. Casting uses Chilpa's receiver proxy, not a provider Connect
 implementation. DRM-protected streams are not decrypted.
 
-Saved tracks carry composers from album credits when available, and labels
-and genres from the album page or the copyright line. Each listing waits at
-most six seconds for that optional metadata, with at most eight albums and
-eight requests shared by credits and genre pages; the answers are cached in
-`credits.json` and `library-enrichment.json` (found for 90 days, empty for
-seven). `library-enrichment.json` also holds a per-account diagnostic of the
-last listing, without tokens, item ids or names.
+Saved tracks, saved albums and opened album pages (`album.get`) carry composers
+from album credits when available, and labels and genres from the album page or
+the copyright line. Each listing waits at most six seconds for that optional
+metadata, with at most eight albums and eight requests shared by credits and
+genre pages; a listing of albums keeps up to four of them for genres. An opened
+album waits at most one second, and credits that arrive later show the next
+time it is opened. The answers are cached in `credits.json` and
+`library-enrichment.json` (found for 90 days, empty for seven).
+`library-enrichment.json` also holds a per-account diagnostic of the last
+listing, without tokens, item ids or names.
 
 Finished listens with at least 30 seconds of confirmed playback are sent as
 `play_log` events through Tidal's event endpoint from a durable local queue

@@ -15,6 +15,11 @@ pub const MAX_ALBUMS: usize = 8;
 pub const MAX_REQUESTS: usize = 8;
 pub const BUDGET: Duration = Duration::from_secs(6);
 pub const PAGE_SIZE: i64 = 100;
+/// How long an opened album waits for its credits. The worker keeps its whole
+/// budget, and what it reads later serves the next open.
+const OPEN_WAIT: Duration = Duration::from_secs(1);
+/// The requests an album listing keeps for genres while credits are missing too.
+const GENRE_SHARE: usize = MAX_REQUESTS / 2;
 
 pub fn service_id(value: &Value) -> String {
     let text = match value {
@@ -23,6 +28,10 @@ pub fn service_id(value: &Value) -> String {
         _ => return String::new(),
     };
     if !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()) { text } else { String::new() }
+}
+
+fn is_placeholder_composer(name: &str) -> bool {
+    matches!(name.trim().to_ascii_lowercase().as_str(), "not applicable" | "n/a")
 }
 
 /// A credits page as composer names per track, the next offset and the total.
@@ -51,7 +60,7 @@ pub fn parse_page(raw: &Value, offset: i64) -> std::result::Result<(Vec<(String,
             let composer = role.to_lowercase().contains("composer");
             for contributor in contributors {
                 let name = contributor.get("name").and_then(Value::as_str).ok_or("Invalid contributor.")?.trim();
-                if composer && !name.is_empty() && !names.iter().any(|known| known == name) {
+                if composer && !name.is_empty() && !is_placeholder_composer(name) && !names.iter().any(|known| known == name) {
                     names.push(name.to_string());
                 }
             }
@@ -109,7 +118,15 @@ fn answer(entry: &Option<Value>, track: &str, now: f64) -> Option<Vec<String>> {
     let entry = entry.as_ref()?;
     if finite(at(at(entry, "expires"), track)).unwrap_or(0.0) > now {
         if let Some(names) = at(at(entry, "tracks"), track).as_array() {
-            return Some(names.iter().filter_map(Value::as_str).map(str::to_string).collect());
+            return Some(
+                names
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty() && !is_placeholder_composer(name))
+                    .map(str::to_string)
+                    .collect(),
+            );
         }
         return None;
     }
@@ -118,6 +135,44 @@ fn answer(entry: &Option<Value>, track: &str, now: f64) -> Option<Vec<String>> {
         return Some(Vec::new());
     }
     None
+}
+
+/// The composers known now across an album, once each, even when only some of
+/// its credit pages were read.
+fn album_names(entry: &Option<Value>, now: f64) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    let Some(entry) = entry else { return names };
+    for (key, values) in at(entry, "tracks").as_object().into_iter().flatten() {
+        if finite(at(at(entry, "expires"), key)).unwrap_or(0.0) > now {
+            for name in values.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::trim) {
+                if !name.is_empty() && !is_placeholder_composer(name) && !names.iter().any(|known| known == name) {
+                    names.push(name.to_string());
+                }
+            }
+        }
+    }
+    names
+}
+
+/// The composers of an album (maybe none) when all its credit pages were read
+/// and are still fresh, or nothing when it still has to be asked. A reset
+/// entry keeps its names but has never been checked.
+fn album_answered(entry: &Option<Value>, now: f64) -> Option<Vec<String>> {
+    let known = entry.as_ref()?;
+    let checked = finite(at(known, "checked_at")).unwrap_or(0.0);
+    if at(known, "offset") != at(known, "total") || checked <= 0.0 {
+        return None;
+    }
+    let names = album_names(entry, now);
+    (!names.is_empty() || checked + EMPTY_TTL > now).then_some(names)
+}
+
+struct FlightGuard<'a>(&'a AtomicBool);
+
+impl Drop for FlightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 fn album_of(item: &Value, kind: &str) -> String {
@@ -186,7 +241,7 @@ impl Credits {
         let mut label_metric = metric(start, "ok");
         label_metric["asked"] = json!(items.len());
         let metrics: Metrics = Arc::new(Mutex::new(json!({"album_label": label_metric, "genres": metric(start, "ok"),
-            "track_credits": metric(start, if kind == "tracks" { "ok" } else { "disabled" })})));
+            "track_credits": metric(start, "ok")})));
         let (mut missing, mut genres): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
         for item in items.iter() {
             let album = album_of(item, kind);
@@ -202,16 +257,31 @@ impl Credits {
                     bump(&metrics, "genres", "cached");
                 }
             }
-            if kind == "tracks" && !crate::json::truthy(at(item, "composers")) {
-                let reference = text(at(item, "ref"));
-                let track = service_id(&json!(reference.strip_prefix("track:").unwrap_or(&reference)));
-                if !album.is_empty() && !track.is_empty() {
-                    if answer(&self.entry(user, &album), &track, start).is_none() {
-                        if !missing.contains(&album) {
-                            missing.push(album.clone());
+            if !album.is_empty() && !crate::json::truthy(at(item, "composers")) {
+                if kind == "tracks" {
+                    let reference = text(at(item, "ref"));
+                    let track = service_id(&json!(reference.strip_prefix("track:").unwrap_or(&reference)));
+                    if !track.is_empty() {
+                        if answer(&self.entry(user, &album), &track, start).is_none() {
+                            if !missing.contains(&album) {
+                                missing.push(album.clone());
+                            }
+                        } else {
+                            bump(&metrics, "track_credits", "cached");
                         }
-                    } else {
-                        bump(&metrics, "track_credits", "cached");
+                    }
+                } else {
+                    match album_answered(&self.entry(user, &album), start) {
+                        None => {
+                            if !missing.contains(&album) {
+                                missing.push(album.clone());
+                            }
+                        }
+                        Some(names) => {
+                            if !names.is_empty() {
+                                bump(&metrics, "track_credits", "cached");
+                            }
+                        }
                     }
                 }
             }
@@ -227,8 +297,9 @@ impl Credits {
                 let (sender, receiver) = mpsc::channel();
                 let (this, worker_metrics, owner) = (self.clone(), metrics.clone(), user.to_string());
                 let (missing, genres) = (missing.clone(), genres.clone());
+                let genre_share = if kind == "albums" { GENRE_SHARE } else { 0 };
                 let spawned = std::thread::Builder::new().name("credits".into()).spawn(move || {
-                    this.fill(&owner, &missing, &genres, deadline, &worker_metrics);
+                    this.fill(&owner, &missing, &genres, genre_share, deadline, &worker_metrics);
                     let _ = sender.send(());
                 });
                 if spawned.is_err() {
@@ -273,22 +344,7 @@ impl Credits {
                 let reference = text(at(item, "ref"));
                 answer(&entry, reference.strip_prefix("track:").unwrap_or(&reference), current).unwrap_or_default()
             } else {
-                let mut names: Vec<String> = Vec::new();
-                if let Some(entry) = &entry {
-                    for (key, values) in at(entry, "tracks").as_object().into_iter().flatten() {
-                        if finite(at(at(entry, "expires"), key)).unwrap_or(0.0) > current {
-                            for name in values.as_array().into_iter().flatten().filter_map(Value::as_str) {
-                                if !names.iter().any(|known| known == name) {
-                                    names.push(name.to_string());
-                                }
-                            }
-                        }
-                    }
-                }
-                if !names.is_empty() {
-                    bump(&metrics, "track_credits", "cached");
-                }
-                names
+                album_names(&entry, current)
             };
             if !names.is_empty() {
                 item["composers"] = json!(names);
@@ -303,8 +359,63 @@ impl Credits {
         self.metadata.record(user, snapshot, Some(deadline));
     }
 
-    fn fill(&self, user: &str, missing: &[String], genres: &[String], deadline: Instant, metrics: &Metrics) {
-        self.fill_inner(user, missing, genres, deadline, metrics);
+    /// Enriches a single opened album page (the album card and its tracks) with
+    /// composer credits using the shared `credits.json` cache without mutating
+    /// listing diagnostics in `library-enrichment.json`. The page waits for
+    /// them at most `OPEN_WAIT`.
+    pub fn enrich_album(self: &Arc<Self>, album_id: &str, album_card: &mut Value, tracks: &mut [Value], user: &str) {
+        let album = service_id(&json!(album_id));
+        if album.is_empty() {
+            return;
+        }
+        let start = now();
+        let deadline = Instant::now() + BUDGET;
+        if !user.is_empty()
+            && album_answered(&self.entry(user, &album), start).is_none()
+            && !self.flight.swap(true, Ordering::AcqRel)
+        {
+            let (sender, receiver) = mpsc::channel();
+            let (this, owner, album_owned) = (self.clone(), user.to_string(), album.clone());
+            let spawned = std::thread::Builder::new().name("credits-album".into()).spawn(move || {
+                let _guard = FlightGuard(&this.flight);
+                let mut requests = 0;
+                let _ = this.fetch_album_credits(&owner, &album_owned, deadline, MAX_REQUESTS, &mut requests, None);
+                let _ = sender.send(());
+            });
+            if spawned.is_err() {
+                self.flight.store(false, Ordering::Release);
+            } else {
+                let _ = receiver.recv_timeout(OPEN_WAIT);
+            }
+        }
+        let current = now();
+        let entry = self.entry(user, &album);
+        for item in tracks.iter_mut() {
+            if crate::json::truthy(at(item, "composers")) {
+                continue;
+            }
+            let reference = text(at(item, "ref"));
+            let track = service_id(&json!(reference.strip_prefix("track:").unwrap_or(&reference)));
+            if track.is_empty() {
+                continue;
+            }
+            if let Some(names) = answer(&entry, &track, current) {
+                if !names.is_empty() {
+                    item["composers"] = json!(names);
+                }
+            }
+        }
+        if !crate::json::truthy(at(album_card, "composers")) {
+            let names = album_names(&entry, current);
+            if !names.is_empty() {
+                album_card["composers"] = json!(names);
+            }
+        }
+    }
+
+    fn fill(&self, user: &str, missing: &[String], genres: &[String], genre_share: usize, deadline: Instant, metrics: &Metrics) {
+        let _guard = FlightGuard(&self.flight);
+        self.fill_inner(user, missing, genres, genre_share, deadline, metrics);
         let genres_asked = read_metric(metrics, "genres", "asked").as_i64().unwrap_or(0);
         let credits_outcome = read_metric(metrics, "track_credits", "outcome");
         {
@@ -321,10 +432,123 @@ impl Credits {
                 metrics[name]["outcome"] = json!("disabled");
             }
         }
-        self.flight.store(false, Ordering::Release);
     }
 
-    fn fill_inner(&self, user: &str, missing: &[String], genres: &[String], deadline: Instant, metrics: &Metrics) {
+    /// Fetches missing/incomplete credit pages for one album within the shared
+    /// request and deadline budget. Returns `Err(true)` on HTTP 429 or
+    /// `Err(false)` on deadline timeout so callers abort further work.
+    fn fetch_album_credits(
+        &self,
+        user: &str,
+        album: &str,
+        deadline: Instant,
+        credit_limit: usize,
+        requests: &mut usize,
+        metrics: Option<&Metrics>,
+    ) -> std::result::Result<(), bool> {
+        let expired = || Instant::now() >= deadline;
+        let mut entry = self.entry(user, album);
+        let mut offset = match &entry {
+            Some(entry) if at(entry, "offset").as_i64() < at(entry, "total").as_i64()
+                && finite(at(entry, "checked_at")).unwrap_or(0.0) + EMPTY_TTL > now() => at(entry, "offset").as_i64().unwrap_or(0),
+            _ => 0,
+        };
+        while *requests < credit_limit && !expired() {
+            *requests += 1;
+            if let Some(metrics) = metrics {
+                bump(metrics, "track_credits", "asked");
+            }
+            let fetched = self.client.get_until(&format!("albums/{album}/items/credits"),
+                &json!({"replace": "true", "includeContributors": "true", "limit": PAGE_SIZE, "offset": offset}), deadline, user);
+            let raw = match fetched {
+                Ok(raw) => raw,
+                Err(error) => {
+                    if let Some(metrics) = metrics {
+                        set_outcome(metrics, "track_credits", &outcome(&error));
+                    }
+                    if error.status == Some(429) {
+                        if let Some(metrics) = metrics {
+                            set_outcome(metrics, "genres", "disabled");
+                        }
+                        return Err(true);
+                    }
+                    break;
+                }
+            };
+            if expired() {
+                if let Some(metrics) = metrics {
+                    set_outcome(metrics, "track_credits", "timeout");
+                }
+                return Err(false);
+            }
+            let (tracks, next_offset, total) = match parse_page(&raw, offset) {
+                Ok(parsed) => parsed,
+                Err(_) => {
+                    if let Some(metrics) = metrics {
+                        set_outcome(metrics, "track_credits", "unexpected shape");
+                    }
+                    break;
+                }
+            };
+            if offset > 0 {
+                let previous = entry.clone().unwrap_or_else(|| json!({}));
+                let seen = list_at(&previous, "seen");
+                if at(&previous, "total").as_i64() != Some(total) || tracks.iter().any(|(key, _)| seen.iter().any(|known| known == key)) {
+                    let mut reset = previous.clone();
+                    reset["offset"] = json!(0);
+                    reset["total"] = json!(0);
+                    reset["checked_at"] = json!(0);
+                    self.store(user, album, reset);
+                    if let Some(metrics) = metrics {
+                        set_outcome(metrics, "track_credits", "unexpected shape");
+                    }
+                    break;
+                }
+            }
+            if expired() {
+                if let Some(metrics) = metrics {
+                    set_outcome(metrics, "track_credits", "timeout");
+                }
+                return Err(false);
+            }
+            self.metadata.remember(user, list_at(&raw, "items"), "tracks", false, false, Some(deadline));
+            if expired() {
+                if let Some(metrics) = metrics {
+                    set_outcome(metrics, "track_credits", "timeout");
+                }
+                return Err(false);
+            }
+            let current = now();
+            let mut stored_tracks = Map::new();
+            let mut stored_expires = Map::new();
+            if let Some(previous) = &entry {
+                for (key, names) in at(previous, "tracks").as_object().into_iter().flatten() {
+                    let until = finite(at(at(previous, "expires"), key)).unwrap_or(0.0);
+                    if until > current {
+                        stored_tracks.insert(key.clone(), names.clone());
+                        stored_expires.insert(key.clone(), json!(until));
+                    }
+                }
+            }
+            for (key, names) in &tracks {
+                stored_tracks.insert(key.clone(), json!(names));
+                stored_expires.insert(key.clone(), json!(current + if names.is_empty() { EMPTY_TTL } else { FOUND_TTL }));
+            }
+            let mut seen: Vec<Value> = if offset > 0 { entry.as_ref().map(|e| list_at(e, "seen").to_vec()).unwrap_or_default() } else { Vec::new() };
+            seen.extend(tracks.iter().map(|(key, _)| json!(key)));
+            let updated = json!({"tracks": stored_tracks, "expires": stored_expires, "offset": next_offset, "total": total,
+                "checked_at": current, "seen": seen});
+            self.store(user, album, updated.clone());
+            entry = Some(updated);
+            offset = next_offset;
+            if offset >= total {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn fill_inner(&self, user: &str, missing: &[String], genres: &[String], genre_share: usize, deadline: Instant, metrics: &Metrics) {
         let mut albums: Vec<String> = Vec::new();
         for album in missing.iter().chain(genres) {
             if !albums.contains(album) {
@@ -338,9 +562,11 @@ impl Credits {
         }
         albums.truncate(MAX_ALBUMS);
         let mut requests = 0;
-        let credit_limit = MAX_REQUESTS - usize::from(!genres.is_empty() && self.genre_turn.lock().unwrap().contains(user));
+        let turn = usize::from(!genres.is_empty() && self.genre_turn.lock().unwrap().contains(user));
+        let wanted = albums.iter().filter(|album| genres.contains(album)).count();
+        let credit_limit = MAX_REQUESTS - turn.max(genre_share.min(wanted));
         let expired = || Instant::now() >= deadline;
-        'albums: for album in &albums {
+        for album in &albums {
             if !missing.contains(album) {
                 continue;
             }
@@ -348,87 +574,8 @@ impl Credits {
                 break;
             }
             self.cursor.lock().unwrap().insert(user.to_string(), album.clone());
-            let mut entry = self.entry(user, album);
-            let mut offset = match &entry {
-                Some(entry) if at(entry, "offset").as_i64() < at(entry, "total").as_i64()
-                    && finite(at(entry, "checked_at")).unwrap_or(0.0) + EMPTY_TTL > now() => at(entry, "offset").as_i64().unwrap_or(0),
-                _ => 0,
-            };
-            while requests < credit_limit && !expired() {
-                requests += 1;
-                bump(metrics, "track_credits", "asked");
-                let fetched = self.client.get_until(&format!("albums/{album}/items/credits"),
-                    &json!({"replace": "true", "includeContributors": "true", "limit": PAGE_SIZE, "offset": offset}), deadline, user);
-                let raw = match fetched {
-                    Ok(raw) => raw,
-                    Err(error) => {
-                        set_outcome(metrics, "track_credits", &outcome(&error));
-                        if error.status == Some(429) {
-                            set_outcome(metrics, "genres", "disabled");
-                            return;
-                        }
-                        break;
-                    }
-                };
-                if expired() {
-                    set_outcome(metrics, "track_credits", "timeout");
-                    return;
-                }
-                let (tracks, next_offset, total) = match parse_page(&raw, offset) {
-                    Ok(parsed) => parsed,
-                    Err(_) => {
-                        set_outcome(metrics, "track_credits", "unexpected shape");
-                        break;
-                    }
-                };
-                if offset > 0 {
-                    let previous = entry.clone().unwrap_or_else(|| json!({}));
-                    let seen = list_at(&previous, "seen");
-                    if at(&previous, "total").as_i64() != Some(total) || tracks.iter().any(|(key, _)| seen.iter().any(|known| known == key)) {
-                        let mut reset = previous.clone();
-                        reset["offset"] = json!(0);
-                        reset["total"] = json!(0);
-                        reset["checked_at"] = json!(0);
-                        self.store(user, album, reset);
-                        set_outcome(metrics, "track_credits", "unexpected shape");
-                        break;
-                    }
-                }
-                if expired() {
-                    set_outcome(metrics, "track_credits", "timeout");
-                    return;
-                }
-                self.metadata.remember(user, list_at(&raw, "items"), "tracks", false, false, Some(deadline));
-                if expired() {
-                    set_outcome(metrics, "track_credits", "timeout");
-                    return;
-                }
-                let current = now();
-                let mut stored_tracks = Map::new();
-                let mut stored_expires = Map::new();
-                if let Some(previous) = &entry {
-                    for (key, names) in at(previous, "tracks").as_object().into_iter().flatten() {
-                        let until = finite(at(at(previous, "expires"), key)).unwrap_or(0.0);
-                        if until > current {
-                            stored_tracks.insert(key.clone(), names.clone());
-                            stored_expires.insert(key.clone(), json!(until));
-                        }
-                    }
-                }
-                for (key, names) in &tracks {
-                    stored_tracks.insert(key.clone(), json!(names));
-                    stored_expires.insert(key.clone(), json!(current + if names.is_empty() { EMPTY_TTL } else { FOUND_TTL }));
-                }
-                let mut seen: Vec<Value> = if offset > 0 { entry.as_ref().map(|e| list_at(e, "seen").to_vec()).unwrap_or_default() } else { Vec::new() };
-                seen.extend(tracks.iter().map(|(key, _)| json!(key)));
-                let updated = json!({"tracks": stored_tracks, "expires": stored_expires, "offset": next_offset, "total": total,
-                    "checked_at": current, "seen": seen});
-                self.store(user, album, updated.clone());
-                entry = Some(updated);
-                offset = next_offset;
-                if offset >= total {
-                    continue 'albums;
-                }
+            if self.fetch_album_credits(user, album, deadline, credit_limit, &mut requests, Some(metrics)).is_err() {
+                return;
             }
         }
         for album in &albums {
@@ -500,5 +647,224 @@ mod tests {
         assert_eq!(answer(&entry, "9", now()), Some(Vec::new()));
         let stale = Some(json!({"tracks": {}, "expires": {}, "offset": 2, "total": 2, "checked_at": 0.0, "seen": []}));
         assert_eq!(answer(&stale, "9", now()), None);
+    }
+
+    #[test]
+    fn album_answered_deduplicates_composers_and_respects_completeness_and_ttl() {
+        let current = now();
+        let complete = Some(json!({
+            "tracks": {"1": ["Gustav Mahler"], "2": ["Gustav Mahler", "Alma Mahler"]},
+            "expires": {"1": current + FOUND_TTL, "2": current + FOUND_TTL},
+            "offset": 2,
+            "total": 2,
+            "checked_at": current,
+            "seen": ["1", "2"]
+        }));
+        assert_eq!(album_answered(&complete, current), Some(vec!["Gustav Mahler".to_string(), "Alma Mahler".to_string()]));
+
+        let partial = Some(json!({
+            "tracks": {"1": ["Gustav Mahler"]},
+            "expires": {"1": current + FOUND_TTL},
+            "offset": 1,
+            "total": 2,
+            "checked_at": current,
+            "seen": ["1"]
+        }));
+        assert_eq!(album_answered(&partial, current), None);
+
+        let empty_fresh = Some(json!({"tracks": {}, "expires": {}, "offset": 2, "total": 2, "checked_at": current, "seen": []}));
+        assert_eq!(album_answered(&empty_fresh, current), Some(Vec::new()));
+
+        let empty_stale = Some(json!({"tracks": {}, "expires": {}, "offset": 2, "total": 2, "checked_at": 0.0, "seen": []}));
+        assert_eq!(album_answered(&empty_stale, current), None);
+    }
+
+    #[test]
+    fn enrich_album_populates_cached_composers_without_touching_listing_diagnostics() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = Arc::new(Client::new(dir.path()));
+        let credits = Arc::new(Credits::new(client, dir.path()));
+        let current = now();
+        credits.store("user-1", "100", json!({
+            "tracks": {"10": ["Johann Sebastian Bach"], "11": ["Johann Sebastian Bach"]},
+            "expires": {"10": current + FOUND_TTL, "11": current + FOUND_TTL},
+            "offset": 2,
+            "total": 2,
+            "checked_at": current,
+            "seen": ["10", "11"]
+        }));
+        let mut album_card = json!({"ref": "album:100", "title": "Organ Works"});
+        let mut tracks = vec![
+            json!({"ref": "track:10", "album_ref": "album:100", "title": "Toccata"}),
+            json!({"ref": "track:11", "album_ref": "album:100", "title": "Fugue"}),
+        ];
+        credits.enrich_album("100", &mut album_card, &mut tracks, "user-1");
+        assert_eq!(album_card["composers"], json!(["Johann Sebastian Bach"]));
+        assert_eq!(tracks[0]["composers"], json!(["Johann Sebastian Bach"]));
+        assert_eq!(tracks[1]["composers"], json!(["Johann Sebastian Bach"]));
+        assert!(!dir.path().join("library-enrichment.json").exists());
+    }
+
+    #[test]
+    fn enrich_albums_uses_cached_composers_and_counts_cached_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = Arc::new(Client::new(dir.path()));
+        let credits = Arc::new(Credits::new(client, dir.path()));
+        let current = now();
+        credits.store("user-1", "200", json!({
+            "tracks": {"20": ["Anton Bruckner"]},
+            "expires": {"20": current + FOUND_TTL},
+            "offset": 1,
+            "total": 1,
+            "checked_at": current,
+            "seen": ["20"]
+        }));
+        let mut albums = vec![json!({"ref": "album:200", "title": "Symphony No. 8", "label": "DG", "genres": ["Classical"]})];
+        credits.enrich(&mut albums, "albums", "user-1");
+        assert_eq!(albums[0]["composers"], json!(["Anton Bruckner"]));
+        let state = read(&dir.path().join("library-enrichment.json"), json!({})).unwrap();
+        let account_key = crate::json::sha256_hex("user-1");
+        let diagnostic = &state["accounts"][&account_key][crate::enrichment::DIAGNOSTIC_KEY];
+        assert_eq!(diagnostic["track_credits"]["outcome"], json!("ok"));
+        assert_eq!(diagnostic["track_credits"]["cached"], json!(1));
+        assert_eq!(diagnostic["track_credits"]["with_data"], json!(1));
+    }
+
+    #[test]
+    fn placeholder_composers_are_filtered_on_parse_and_cached_reads() {
+        let raw = json!({"totalNumberOfItems": 1, "items": [
+            {"type": "track", "item": {"id": 1}, "credits": [
+                {"type": "Composer", "contributors": [{"name": "Not Applicable"}, {"name": "N/A"}, {"name": "Gustav Mahler"}]}
+            ]}
+        ]});
+        let (tracks, _, _) = parse_page(&raw, 0).unwrap();
+        assert_eq!(tracks, vec![("1".to_string(), vec!["Gustav Mahler".to_string()])]);
+
+        let current = now();
+        let cached = Some(json!({
+            "tracks": {"1": ["Not Applicable", "n/a", "Gustav Mahler"]},
+            "expires": {"1": current + FOUND_TTL},
+            "offset": 1,
+            "total": 1,
+            "checked_at": current,
+            "seen": ["1"]
+        }));
+        assert_eq!(answer(&cached, "1", current), Some(vec!["Gustav Mahler".to_string()]));
+        assert_eq!(album_answered(&cached, current), Some(vec!["Gustav Mahler".to_string()]));
+    }
+
+    /// A local server that answers every request with `reply` of its request
+    /// line, once `gate` is free, and the request lines it has seen.
+    fn server(gate: Arc<Mutex<()>>, reply: fn(&str) -> Value) -> (String, Arc<Mutex<Vec<String>>>) {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let lines: Vec<String> = BufReader::new(&stream).lines().map_while(std::result::Result::ok).take_while(|line| !line.is_empty()).collect();
+                let line = lines.first().cloned().unwrap_or_default();
+                let body = reply(&line).to_string();
+                log.lock().unwrap().push(line);
+                drop(gate.lock());
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        (base, seen)
+    }
+
+    fn asked(seen: &Mutex<Vec<String>>, part: &str) -> usize {
+        seen.lock().unwrap().iter().filter(|line| line.contains(part)).count()
+    }
+
+    fn mocked(dir: &std::path::Path, base: String) -> Arc<Credits> {
+        Arc::new(Credits::new(Arc::new(Client::mocked(dir, "user-1", base)), dir))
+    }
+
+    /// Waits for the worker an opened album leaves behind, however loaded the machine is.
+    fn settle(credits: &Credits) {
+        let start = Instant::now();
+        while credits.flight.load(Ordering::Acquire) {
+            assert!(start.elapsed() < Duration::from_secs(60), "the credits worker never ended");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn credit(track: i64, name: &str) -> Value {
+        json!({"type": "track", "item": {"id": track}, "credits": [{"type": "Composer", "contributors": [{"name": name}]}]})
+    }
+
+    #[test]
+    fn an_album_listing_asks_for_credits_and_genres() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, seen) = server(Default::default(), |line| {
+            if line.contains("/items/credits") { json!({"totalNumberOfItems": 1, "items": [credit(1, "Clara Schumann")]}) } else { json!({}) }
+        });
+        let credits = mocked(dir.path(), base);
+        let mut albums: Vec<Value> = (100..124).map(|id| json!({"ref": format!("album:{id}")})).collect();
+        credits.enrich(&mut albums, "albums", "user-1");
+        assert_eq!((asked(&seen, "/items/credits"), asked(&seen, "pages/album")), (4, 4));
+    }
+
+    #[test]
+    fn an_album_whose_pages_were_reset_is_asked_again() {
+        let dir = tempfile::tempdir().unwrap();
+        // The total moved from the two tracks of the saved page to three.
+        let (base, seen) = server(Default::default(), |line| {
+            if line.contains("offset=0") {
+                json!({"totalNumberOfItems": 3, "items": [credit(1, "Clara Schumann"), credit(2, "Fanny Mendelssohn"), credit(3, "Amy Beach")]})
+            } else {
+                json!({"totalNumberOfItems": 3, "items": [credit(2, "Fanny Mendelssohn"), credit(3, "Amy Beach")]})
+            }
+        });
+        let credits = mocked(dir.path(), base);
+        let current = now();
+        credits.store("user-1", "500", json!({"tracks": {"1": ["Clara Schumann"]}, "expires": {"1": current + FOUND_TTL},
+            "offset": 1, "total": 2, "checked_at": current, "seen": ["1"]}));
+        // The first open finds the change, the second reads the album again.
+        for _ in 0..2 {
+            credits.enrich_album("500", &mut json!({"ref": "album:500"}), &mut [], "user-1");
+            settle(&credits);
+        }
+        assert_eq!(asked(&seen, "/items/credits"), 2);
+        let mut card = json!({"ref": "album:500"});
+        credits.enrich_album("500", &mut card, &mut [], "user-1");
+        assert_eq!(card["composers"], json!(["Clara Schumann", "Fanny Mendelssohn", "Amy Beach"]));
+    }
+
+    #[test]
+    fn an_album_read_in_part_shows_the_composers_it_has() {
+        let dir = tempfile::tempdir().unwrap();
+        // Every further page is unreadable.
+        let (base, _) = server(Default::default(), |_| json!({}));
+        let credits = mocked(dir.path(), base);
+        let current = now();
+        credits.store("user-1", "600", json!({"tracks": {"1": ["Clara Schumann"]}, "expires": {"1": current + FOUND_TTL},
+            "offset": 1, "total": 2, "checked_at": current, "seen": ["1"]}));
+        let mut card = json!({"ref": "album:600"});
+        credits.enrich_album("600", &mut card, &mut [], "user-1");
+        assert_eq!(card["composers"], json!(["Clara Schumann"]), "on its page");
+        let mut albums = vec![json!({"ref": "album:600", "genres": ["Classical"]})];
+        credits.enrich(&mut albums, "albums", "user-1");
+        assert_eq!(albums[0]["composers"], json!(["Clara Schumann"]), "in a listing");
+    }
+
+    #[test]
+    fn an_opened_album_does_not_wait_for_slow_credits() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = Arc::new(Mutex::new(()));
+        let (base, _) = server(gate.clone(), |_| json!({"totalNumberOfItems": 1, "items": [credit(1, "Clara Schumann")]}));
+        let credits = mocked(dir.path(), base);
+        let held = gate.lock().unwrap();
+        let opened = Instant::now();
+        credits.enrich_album("700", &mut json!({"ref": "album:700"}), &mut [], "user-1");
+        assert!(opened.elapsed() < BUDGET - Duration::from_secs(1), "the page waited {:?}", opened.elapsed());
+        drop(held);
+        settle(&credits);
+        let mut card = json!({"ref": "album:700"});
+        credits.enrich_album("700", &mut card, &mut [], "user-1");
+        assert_eq!(card["composers"], json!(["Clara Schumann"]), "the late answer serves the next open");
     }
 }

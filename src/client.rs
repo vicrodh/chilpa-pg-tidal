@@ -66,6 +66,9 @@ pub struct Client {
     path: PathBuf,
     session: Mutex<Session>,
     http: reqwest::blocking::Client,
+    /// Where a unit test sends every request instead of the provider.
+    #[cfg(test)]
+    mock: Option<String>,
 }
 
 pub enum Body {
@@ -78,7 +81,18 @@ impl Client {
         let path = data.join("account.json");
         let account = read_or(&path, json!({}));
         let account = if account.is_object() { account } else { json!({}) };
-        Client { path, session: Mutex::new(Session { account, generation: 0 }), http: http_client() }
+        Client { path, session: Mutex::new(Session { account, generation: 0 }), http: http_client(),
+            #[cfg(test)]
+            mock: None }
+    }
+
+    /// A signed-in client whose requests all go to a local test server.
+    #[cfg(test)]
+    pub fn mocked(data: &Path, user: &str, base: String) -> Client {
+        let mut client = Client::new(data);
+        client.session().account = json!({"access_token": "test", "user_id": user, "country": "US", "expires": now() + 3600.0});
+        client.mock = Some(base);
+        client
     }
 
     pub fn http(&self) -> &reqwest::blocking::Client {
@@ -118,7 +132,13 @@ impl Client {
     pub fn send(&self, method: &str, url: &str, query: &[(String, String)], headers: &[(&str, String)], body: Body,
                 timeout: Option<Duration>) -> Result<Reply> {
         let method = reqwest::Method::from_bytes(method.as_bytes()).map_err(|_| Failure::new("Invalid request."))?;
-        let mut request = self.http.request(method, endpoint(url)).timeout(timeout.unwrap_or(Duration::from_secs(30)));
+        let address = endpoint(url);
+        #[cfg(test)]
+        let address = match (&self.mock, address.strip_prefix("https://")) {
+            (Some(base), Some(rest)) => format!("{base}/{rest}"),
+            _ => address,
+        };
+        let mut request = self.http.request(method, address).timeout(timeout.unwrap_or(Duration::from_secs(30)));
         if !query.is_empty() {
             request = request.query(query);
         }
