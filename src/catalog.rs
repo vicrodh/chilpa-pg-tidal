@@ -299,11 +299,12 @@ impl Catalog {
             }
             card(&track, Some("track"), "")
         }).collect();
-        let mut album_card = record_card(&raw, "album", "");
-        let mut rows = track_context(rows, &format!("album:{key}"));
+        let (mut album_card, mut rows) = (record_card(&raw, "album", ""), rows);
         if let Some(credits) = &self.credits {
             credits.enrich_album(&key, &mut album_card, &mut rows, &user);
         }
+        // After the credits, which find a track by its bare reference.
+        let rows = track_context(rows, &format!("album:{key}"));
         let total = rows.len();
         Ok(json!({"album": album_card, "tracks": rows, "total": total}))
     }
@@ -1367,6 +1368,24 @@ mod tests {
         assert!(catalog.playlist(&json!({"ref": "playlist:P"})).is_ok());
         catalog.forget_playlists();
         assert!(catalog.playlist(&json!({"ref": "playlist:P"})).is_err(), "a sign-out drops them");
+    }
+
+    #[test]
+    fn an_opened_album_names_the_composers_of_its_tracks() {
+        let folder = tempfile::tempdir().unwrap();
+        let until = crate::client::now() + 3600.0;
+        std::fs::write(folder.path().join("credits.json"), json!({"version": 1, "accounts": {"user-1": {"4": {
+            "tracks": {"7": ["Clara Schumann"]}, "expires": {"7": until}, "offset": 1, "total": 1,
+            "checked_at": until - 3600.0, "seen": ["7"]}}}}).to_string()).unwrap();
+        // Nothing listens there: every answer comes from the caches.
+        let client = Arc::new(Client::mocked(folder.path(), "user-1", "http://127.0.0.1:9".into()));
+        let credits = Arc::new(Credits::new(client.clone(), folder.path()));
+        let catalog = Catalog::new(client, Arc::new(Cache::default()), Some(credits));
+        catalog.cache.get(&cache_key(&["user-1", "albums/4", &json!({}).to_string(), "v1"]), || Ok(json!({"id": 4, "title": "Record"}))).unwrap();
+        catalog.cache.get(&cache_key(&["user-1", "album-tracks", "4"]), || Ok(json!([{"id": 7, "title": "Song", "duration": 200}]))).unwrap();
+        let album = catalog.album(&json!({"ref": "album:4"})).unwrap();
+        assert_eq!(album["tracks"][0]["composers"], json!(["Clara Schumann"]), "{album}");
+        assert_eq!(album["tracks"][0]["ref"], "track:7@album:4");
     }
 
     #[test]
