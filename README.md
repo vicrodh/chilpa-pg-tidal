@@ -84,9 +84,14 @@ from album credits when available, and labels and genres from the album page or
 the copyright line. Each listing waits at most six seconds for that optional
 metadata, with at most eight albums and eight requests shared by credits and
 genre pages; a listing of albums keeps up to four of them for genres. An opened
-album waits at most one second, and credits that arrive later show the next
-time it is opened. The answers are cached in `credits.json` and
-`library-enrichment.json` (found for 90 days, empty for seven).
+album asks for its credits in at most eight requests and six seconds, and waits
+for them at most one second. Later answers are cached, but Chilpa keeps the
+tracks of an opened album for up to six hours, so its rows can take that long
+to show them. The answers are cached in `credits.json` and
+`library-enrichment.json` (found for 90 days, empty for seven); an opened album
+with composers on some tracks is not asked again about the others until the
+known ones expire. An album whose credits Tidal refuses or answers unreadably is
+left alone for six hours.
 `library-enrichment.json` also holds a per-account diagnostic of the last
 listing, without tokens, item ids or names.
 

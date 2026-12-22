@@ -8,7 +8,7 @@ use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 pub const MAX_ALBUMS: usize = 8;
@@ -20,6 +20,13 @@ pub const PAGE_SIZE: i64 = 100;
 const OPEN_WAIT: Duration = Duration::from_secs(1);
 /// The requests an album listing keeps for genres while credits are missing too.
 const GENRE_SHARE: usize = MAX_REQUESTS / 2;
+/// Albums whose credits are read at once.
+const MAX_READS: usize = 4;
+/// How long an album whose credits the provider refuses, or answers in a shape
+/// that cannot be read, is left alone.
+const FAILED_FOR: Duration = Duration::from_secs(6 * 60 * 60);
+/// Failures remembered at once, in memory only.
+const MAX_FAILED: usize = 4096;
 
 pub fn service_id(value: &Value) -> String {
     let text = match value {
@@ -78,6 +85,10 @@ pub struct Credits {
     path: PathBuf,
     pub metadata: Arc<Enrichment>,
     flight: AtomicBool,
+    reads: Arc<Reads>,
+    failed: Mutex<HashMap<(String, String), Instant>>,
+    open_wait: Duration,
+    budget: Duration,
     cursor: Mutex<HashMap<String, String>>,
     genre_turn: Mutex<HashSet<String>>,
     accounts: Mutex<Map<String, Value>>,
@@ -167,6 +178,44 @@ fn album_answered(entry: &Option<Value>, now: f64) -> Option<Vec<String>> {
     (!names.is_empty() || checked + EMPTY_TTL > now).then_some(names)
 }
 
+/// The albums whose credits are being read, by account and album.
+#[derive(Default)]
+struct Reads {
+    albums: Mutex<HashSet<(String, String)>>,
+    ended: Condvar,
+}
+
+/// One album's read. Dropping it wakes whoever waits for that album.
+struct Read {
+    reads: Arc<Reads>,
+    key: (String, String),
+}
+
+impl Reads {
+    /// The read of one album, once no other read of it runs and a place is
+    /// free, or nothing when that takes until `deadline`.
+    fn claim(self: &Arc<Self>, user: &str, album: &str, deadline: Instant) -> Option<Read> {
+        let key = (user.to_string(), album.to_string());
+        let mut albums = self.albums.lock().unwrap();
+        while albums.contains(&key) || albums.len() >= MAX_READS {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            albums = self.ended.wait_timeout(albums, remaining).unwrap().0;
+        }
+        albums.insert(key.clone());
+        Some(Read { reads: self.clone(), key })
+    }
+}
+
+impl Drop for Read {
+    fn drop(&mut self) {
+        self.reads.albums.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&self.key);
+        self.reads.ended.notify_all();
+    }
+}
+
 struct FlightGuard<'a>(&'a AtomicBool);
 
 impl Drop for FlightGuard<'_> {
@@ -214,6 +263,7 @@ impl Credits {
             _ => Map::new(),
         };
         Credits { client, path, metadata: Arc::new(Enrichment::new(data)), flight: AtomicBool::new(false),
+            reads: Default::default(), failed: Default::default(), open_wait: OPEN_WAIT, budget: BUDGET,
             cursor: Mutex::new(HashMap::new()), genre_turn: Mutex::new(HashSet::new()), accounts: Mutex::new(accounts) }
     }
 
@@ -232,12 +282,28 @@ impl Credits {
         let _ = save(&self.path, &json!({"version": 1, "accounts": accounts.clone()}));
     }
 
+    /// Whether the provider refused this album's credits a short time ago.
+    fn failing(&self, user: &str, album: &str) -> bool {
+        self.failed.lock().unwrap().get(&(user.to_string(), album.to_string())).is_some_and(|at| at.elapsed() < FAILED_FOR)
+    }
+
+    fn fail(&self, user: &str, album: &str) {
+        let mut failed = self.failed.lock().unwrap();
+        if failed.len() >= MAX_FAILED {
+            failed.retain(|_, at| at.elapsed() < FAILED_FOR);
+            if failed.len() >= MAX_FAILED {
+                failed.clear();
+            }
+        }
+        failed.insert((user.to_string(), album.to_string()), Instant::now());
+    }
+
     pub fn enrich(self: &Arc<Self>, items: &mut [Value], kind: &str, user: &str) {
         if kind != "tracks" && kind != "albums" {
             return;
         }
         let start = now();
-        let deadline = Instant::now() + BUDGET;
+        let deadline = Instant::now() + self.budget;
         let mut label_metric = metric(start, "ok");
         label_metric["asked"] = json!(items.len());
         let metrics: Metrics = Arc::new(Mutex::new(json!({"album_label": label_metric, "genres": metric(start, "ok"),
@@ -263,7 +329,7 @@ impl Credits {
                     let track = service_id(&json!(reference.strip_prefix("track:").unwrap_or(&reference)));
                     if !track.is_empty() {
                         if answer(&self.entry(user, &album), &track, start).is_none() {
-                            if !missing.contains(&album) {
+                            if !missing.contains(&album) && !self.failing(user, &album) {
                                 missing.push(album.clone());
                             }
                         } else {
@@ -273,7 +339,7 @@ impl Credits {
                 } else {
                     match album_answered(&self.entry(user, &album), start) {
                         None => {
-                            if !missing.contains(&album) {
+                            if !missing.contains(&album) && !self.failing(user, &album) {
                                 missing.push(album.clone());
                             }
                         }
@@ -368,24 +434,22 @@ impl Credits {
         if album.is_empty() {
             return;
         }
-        let start = now();
-        let deadline = Instant::now() + BUDGET;
-        if !user.is_empty()
-            && album_answered(&self.entry(user, &album), start).is_none()
-            && !self.flight.swap(true, Ordering::AcqRel)
-        {
-            let (sender, receiver) = mpsc::channel();
-            let (this, owner, album_owned) = (self.clone(), user.to_string(), album.clone());
-            let spawned = std::thread::Builder::new().name("credits-album".into()).spawn(move || {
-                let _guard = FlightGuard(&this.flight);
-                let mut requests = 0;
-                let _ = this.fetch_album_credits(&owner, &album_owned, deadline, MAX_REQUESTS, &mut requests, None);
-                let _ = sender.send(());
-            });
-            if spawned.is_err() {
-                self.flight.store(false, Ordering::Release);
-            } else {
-                let _ = receiver.recv_timeout(OPEN_WAIT);
+        let needed = || album_answered(&self.entry(user, &album), now()).is_none() && !self.failing(user, &album);
+        if !user.is_empty() && needed() {
+            // The host opens an album with two calls at once, for its page and
+            // for its tracks: the second waits for the read of the first.
+            let wait = Instant::now() + self.open_wait;
+            if let Some(read) = self.reads.claim(user, &album, wait).filter(|_| needed()) {
+                let (sender, receiver) = mpsc::channel();
+                let (this, owner, album) = (self.clone(), user.to_string(), album.clone());
+                let spawned = std::thread::Builder::new().name("credits-album".into()).spawn(move || {
+                    let _ = this.fetch_album_credits(&owner, &album, Instant::now() + this.budget, MAX_REQUESTS, &mut 0, None);
+                    drop(read);
+                    let _ = sender.send(());
+                });
+                if spawned.is_ok() {
+                    let _ = receiver.recv_timeout(wait.saturating_duration_since(Instant::now()));
+                }
             }
         }
         let current = now();
@@ -448,10 +512,14 @@ impl Credits {
     ) -> std::result::Result<(), bool> {
         let expired = || Instant::now() >= deadline;
         let mut entry = self.entry(user, album);
+        let mut resumed = true;
         let mut offset = match &entry {
             Some(entry) if at(entry, "offset").as_i64() < at(entry, "total").as_i64()
                 && finite(at(entry, "checked_at")).unwrap_or(0.0) + EMPTY_TTL > now() => at(entry, "offset").as_i64().unwrap_or(0),
-            _ => 0,
+            _ => {
+                resumed = false;
+                0
+            }
         };
         while *requests < credit_limit && !expired() {
             *requests += 1;
@@ -472,6 +540,9 @@ impl Credits {
                         }
                         return Err(true);
                     }
+                    if matches!(error.status, Some(400 | 403 | 404 | 410 | 422 | 451)) {
+                        self.fail(user, album);
+                    }
                     break;
                 }
             };
@@ -484,6 +555,7 @@ impl Credits {
             let (tracks, next_offset, total) = match parse_page(&raw, offset) {
                 Ok(parsed) => parsed,
                 Err(_) => {
+                    self.fail(user, album);
                     if let Some(metrics) = metrics {
                         set_outcome(metrics, "track_credits", "unexpected shape");
                     }
@@ -499,6 +571,10 @@ impl Credits {
                     reset["total"] = json!(0);
                     reset["checked_at"] = json!(0);
                     self.store(user, album, reset);
+                    // Pages that disagree within one read would do it again.
+                    if !resumed {
+                        self.fail(user, album);
+                    }
                     if let Some(metrics) = metrics {
                         set_outcome(metrics, "track_credits", "unexpected shape");
                     }
@@ -566,16 +642,26 @@ impl Credits {
         let wanted = albums.iter().filter(|album| genres.contains(album)).count();
         let credit_limit = MAX_REQUESTS - turn.max(genre_share.min(wanted));
         let expired = || Instant::now() >= deadline;
+        // Requests kept for genres are worth nothing once the time is gone.
+        let credit_deadline = if genre_share.min(wanted) > 0 {
+            Instant::now() + deadline.saturating_duration_since(Instant::now()) / 2
+        } else {
+            deadline
+        };
         for album in &albums {
             if !missing.contains(album) {
                 continue;
             }
-            if requests >= credit_limit || expired() {
+            if requests >= credit_limit || Instant::now() >= credit_deadline {
                 break;
             }
+            // An opened album is reading it already.
+            let Some(_read) = self.reads.claim(user, album, Instant::now()) else { continue };
             self.cursor.lock().unwrap().insert(user.to_string(), album.clone());
-            if self.fetch_album_credits(user, album, deadline, credit_limit, &mut requests, Some(metrics)).is_err() {
-                return;
+            match self.fetch_album_credits(user, album, credit_deadline, credit_limit, &mut requests, Some(metrics)) {
+                Ok(()) => {}
+                Err(limited) if limited || expired() => return,
+                Err(_) => break,
             }
         }
         for album in &albums {
@@ -754,7 +840,8 @@ mod tests {
     }
 
     /// A local server that answers every request with `reply` of its request
-    /// line, once `gate` is free, and the request lines it has seen.
+    /// line, a number being an error status, and the request lines it has
+    /// seen. Credits wait until `gate` is free.
     fn server(gate: Arc<Mutex<()>>, reply: fn(&str) -> Value) -> (String, Arc<Mutex<Vec<String>>>) {
         use std::io::{BufRead, BufReader, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -763,13 +850,19 @@ mod tests {
         let log = seen.clone();
         std::thread::spawn(move || {
             for stream in listener.incoming() {
-                let mut stream = stream.unwrap();
-                let lines: Vec<String> = BufReader::new(&stream).lines().map_while(std::result::Result::ok).take_while(|line| !line.is_empty()).collect();
-                let line = lines.first().cloned().unwrap_or_default();
-                let body = reply(&line).to_string();
-                log.lock().unwrap().push(line);
-                drop(gate.lock());
-                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let (mut stream, gate, log) = (stream.unwrap(), gate.clone(), log.clone());
+                std::thread::spawn(move || {
+                    let lines: Vec<String> = BufReader::new(&stream).lines().map_while(std::result::Result::ok).take_while(|line| !line.is_empty()).collect();
+                    let line = lines.first().cloned().unwrap_or_default();
+                    let (credits, answer) = (line.contains("/items/credits"), reply(&line));
+                    log.lock().unwrap().push(line);
+                    if credits {
+                        drop(gate.lock());
+                    }
+                    let status = answer.as_u64().unwrap_or(200);
+                    let body = answer.to_string();
+                    let _ = write!(stream, "HTTP/1.1 {status} Answer\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                });
             }
         });
         (base, seen)
@@ -783,13 +876,23 @@ mod tests {
         Arc::new(Credits::new(Arc::new(Client::mocked(dir, "user-1", base)), dir))
     }
 
-    /// Waits for the worker an opened album leaves behind, however loaded the machine is.
+    /// Waits for the workers opened albums leave behind, however loaded the machine is.
     fn settle(credits: &Credits) {
+        until(|| credits.reads.albums.lock().unwrap().is_empty());
+    }
+
+    fn until(ready: impl Fn() -> bool) {
         let start = Instant::now();
-        while credits.flight.load(Ordering::Acquire) {
-            assert!(start.elapsed() < Duration::from_secs(60), "the credits worker never ended");
+        while !ready() {
+            assert!(start.elapsed() < Duration::from_secs(60), "it never happened");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    fn open(credits: &Arc<Credits>, album: &str) -> Value {
+        let mut card = json!({"ref": format!("album:{album}")});
+        credits.enrich_album(album, &mut card, &mut [], "user-1");
+        card["composers"].clone()
     }
 
     fn credit(track: i64, name: &str) -> Value {
@@ -802,7 +905,8 @@ mod tests {
         let (base, seen) = server(Default::default(), |line| {
             if line.contains("/items/credits") { json!({"totalNumberOfItems": 1, "items": [credit(1, "Clara Schumann")]}) } else { json!({}) }
         });
-        let credits = mocked(dir.path(), base);
+        let mut credits = mocked(dir.path(), base);
+        Arc::get_mut(&mut credits).unwrap().budget = Duration::from_secs(60);
         let mut albums: Vec<Value> = (100..124).map(|id| json!({"ref": format!("album:{id}")})).collect();
         credits.enrich(&mut albums, "albums", "user-1");
         assert_eq!((asked(&seen, "/items/credits"), asked(&seen, "pages/album")), (4, 4));
@@ -866,5 +970,65 @@ mod tests {
         let mut card = json!({"ref": "album:700"});
         credits.enrich_album("700", &mut card, &mut [], "user-1");
         assert_eq!(card["composers"], json!(["Clara Schumann"]), "the late answer serves the next open");
+    }
+
+    #[test]
+    fn two_calls_opening_one_album_both_get_its_composers() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = Arc::new(Mutex::new(()));
+        let (base, seen) = server(gate.clone(), |_| json!({"totalNumberOfItems": 1, "items": [credit(1, "Clara Schumann")]}));
+        let mut credits = mocked(dir.path(), base);
+        Arc::get_mut(&mut credits).unwrap().open_wait = Duration::from_secs(60);
+        let held = gate.lock().unwrap();
+        let calls: Vec<_> = (0..2).map(|_| {
+            let credits = credits.clone();
+            std::thread::spawn(move || open(&credits, "800"))
+        }).collect();
+        until(|| asked(&seen, "/items/credits") > 0);
+        std::thread::sleep(Duration::from_millis(200));
+        drop(held);
+        for call in calls {
+            assert_eq!(call.join().unwrap(), json!(["Clara Schumann"]));
+        }
+        assert_eq!(asked(&seen, "/items/credits"), 1, "one read serves both");
+    }
+
+    #[test]
+    fn an_album_opened_during_a_listing_gets_its_composers() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, _) = server(Default::default(), |_| json!({"totalNumberOfItems": 1, "items": [credit(1, "Clara Schumann")]}));
+        let mut credits = mocked(dir.path(), base);
+        Arc::get_mut(&mut credits).unwrap().open_wait = Duration::from_secs(60);
+        credits.flight.store(true, Ordering::Release);
+        assert_eq!(open(&credits, "810"), json!(["Clara Schumann"]));
+    }
+
+    #[test]
+    fn credits_that_hang_leave_time_for_genres() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = Arc::new(Mutex::new(()));
+        let (base, seen) = server(gate.clone(), |_| json!({}));
+        let credits = mocked(dir.path(), base);
+        let _held = gate.lock().unwrap();
+        credits.enrich(&mut [json!({"ref": "album:820"}), json!({"ref": "album:821"})], "albums", "user-1");
+        assert!(asked(&seen, "pages/album") > 0, "{:?}", seen.lock().unwrap());
+    }
+
+    #[test]
+    fn an_album_whose_credits_are_refused_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, seen) = server(Default::default(), |line| {
+            if line.contains("albums/830/") { json!(404) } else if line.contains("albums/831/") { json!({}) } else { json!(429) }
+        });
+        let credits = mocked(dir.path(), base);
+        for (album, requests) in [("830", 1), ("831", 1), ("832", 2)] {
+            for _ in 0..2 {
+                assert_eq!(open(&credits, album), Value::Null);
+                settle(&credits);
+            }
+            assert_eq!(asked(&seen, &format!("albums/{album}/")), requests, "album {album}");
+        }
+        credits.enrich(&mut [json!({"ref": "album:830", "genres": ["Classical"]})], "albums", "user-1");
+        assert_eq!(asked(&seen, "albums/830/"), 1, "nor does a listing ask for it");
     }
 }
