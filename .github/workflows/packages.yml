@@ -18,6 +18,8 @@ env:
   CARGO_BUILD_JOBS: '2'
   CARGO_TERM_COLOR: always
 
+# The repository variable MACOS_ARM_RUNNER sends the Apple Silicon jobs to a
+# self-hosted runner; without it they use GitHub's. Pull requests never do.
 jobs:
   linux:
     strategy:
@@ -57,7 +59,7 @@ jobs:
       matrix:
         include:
           - arch: aarch64
-            runner: macos-26
+            runner: ${{ github.event_name != 'pull_request' && vars.MACOS_ARM_RUNNER || 'macos-26' }}
           - arch: x86_64
             runner: macos-26-intel
     runs-on: ${{ matrix.runner }}
@@ -137,7 +139,7 @@ jobs:
             asset: Chilpa-0.1.4-aarch64.AppImage
             sha256: dd9888b79870bc42ffd52cb924ae8ecae0b3049db66a1409fb3ccfdc3c1856e0
           - platform: macos-aarch64
-            runner: macos-26
+            runner: ${{ github.event_name != 'pull_request' && vars.MACOS_ARM_RUNNER || 'macos-26' }}
             asset: Chilpa-0.1.4-macos-aarch64.zip
             sha256: 78c0d48dbda49861c1dc78a1da6724203d174c058ffd48af67b808e15b709763
           - platform: macos-x86_64
