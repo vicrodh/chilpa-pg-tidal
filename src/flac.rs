@@ -106,6 +106,8 @@ pub fn decode(data: Vec<u8>, bits: u32, rate: u32, expected: u64) -> Result<(Vec
     if samples != expected || parameters.bits_per_sample != Some(bits) {
         return Err(mismatch());
     }
+    // Room is reserved for two channels; what a mono stream leaves unused is returned.
+    output.shrink_to_fit();
     Ok((output, channels))
 }
 

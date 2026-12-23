@@ -11,18 +11,18 @@ use crate::client::Client;
 use crate::flac;
 use crate::items::reference;
 use crate::json::{at, str_at, text};
+use crate::pcm::{self, Pcm};
 use crate::reporting::token_urlsafe;
 use crate::state::{Failure, Result};
 use base64::Engine;
 use regex::Regex;
 use serde_json::{json, Value};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-const CACHE_BYTES: usize = 64 * 1024 * 1024;
 const WINDOW: u64 = 512 * 1024;
 /// The most bytes one `stream.read` returns.
 const READ_MAX: u64 = 1024 * 1024;
@@ -226,12 +226,6 @@ pub fn stream_format(raw: &Value) -> Result<Value> {
 
 type Flight = Arc<(Mutex<Option<Result<Arc<Vec<u8>>>>>, Condvar)>;
 
-struct Segments {
-    cache: HashMap<usize, Arc<Vec<u8>>>,
-    order: VecDeque<usize>,
-    flights: HashMap<usize, Flight>,
-}
-
 pub struct Dash {
     http: reqwest::blocking::Client,
     pub rate: u32,
@@ -243,11 +237,20 @@ pub struct Dash {
     width: u64,
     header: Vec<u8>,
     pub length: u64,
-    state: Mutex<Segments>,
+    /// Fragments being fetched. Held while the decoded store is asked, never after it.
+    flights: Mutex<HashMap<usize, Flight>>,
+    pcm: Arc<Pcm>,
+    id: u64,
+}
+
+impl Drop for Dash {
+    fn drop(&mut self) {
+        self.pcm.forget(self.id);
+    }
 }
 
 impl Dash {
-    pub fn new(http: reqwest::blocking::Client, xml: &[u8], bits: u32) -> Result<Arc<Dash>> {
+    pub fn new(http: reqwest::blocking::Client, pcm: Arc<Pcm>, xml: &[u8], bits: u32) -> Result<Arc<Dash>> {
         if xml.len() > 2 * 1024 * 1024 {
             return Err(Failure::new("The audio manifest is too large."));
         }
@@ -257,17 +260,18 @@ impl Dash {
         if declared_bits != bits || declared_rate != found.rate || !(1..=8).contains(&channels) {
             return Err(Failure::new("The FLAC fragment does not match its sample timeline."));
         }
-        let asset = Dash::build(http, found.rate, bits, channels, init, found.segments)?;
+        let asset = Dash::build(http, pcm, found.rate, bits, channels, init, found.segments)?;
         // A stream whose first fragment cannot be read fails here, where the
         // host expects it, not halfway through its first read.
+        asset.pcm.reading(asset.id, 0);
         asset.segment(0)?;
         asset.prefetch(1);
         Ok(asset)
     }
 
     /// The virtual WAV over a checked fragment timeline; nothing is read yet.
-    fn build(http: reqwest::blocking::Client, rate: u32, bits: u32, channels: usize, init: Vec<u8>, segments: Vec<(String, u64)>)
-        -> Result<Arc<Dash>> {
+    fn build(http: reqwest::blocking::Client, pcm: Arc<Pcm>, rate: u32, bits: u32, channels: usize, init: Vec<u8>,
+        segments: Vec<(String, u64)>) -> Result<Arc<Dash>> {
         let mut starts = Vec::with_capacity(segments.len());
         let mut samples = 0u64;
         for (_, frames) in &segments {
@@ -292,8 +296,9 @@ impl Dash {
         header.extend_from_slice(&(bits as u16).to_le_bytes());
         header.extend_from_slice(b"data");
         header.extend_from_slice(&(size as u32).to_le_bytes());
+        let id = pcm.stream();
         Ok(Arc::new(Dash { http, rate, bits, channels, init, segments, starts, width, header,
-            length: 44 + size, state: Mutex::new(Segments { cache: HashMap::new(), order: VecDeque::new(), flights: HashMap::new() }) }))
+            length: 44 + size, flights: Mutex::default(), pcm, id }))
     }
 
     fn decode(&self, index: usize) -> Result<Vec<u8>> {
@@ -311,17 +316,15 @@ impl Dash {
     /// never fetched twice.
     fn segment(&self, index: usize) -> Result<Arc<Vec<u8>>> {
         let flight = {
-            let mut state = self.state.lock().unwrap();
-            if let Some(found) = state.cache.get(&index).cloned() {
-                state.order.retain(|known| *known != index);
-                state.order.push_back(index);
+            let mut flights = self.flights.lock().unwrap();
+            if let Some(found) = self.pcm.get(self.id, index) {
                 return Ok(found);
             }
-            match state.flights.get(&index) {
+            match flights.get(&index) {
                 Some(flight) => Err(flight.clone()),
                 None => {
                     let flight: Flight = Arc::new((Mutex::new(None), Condvar::new()));
-                    state.flights.insert(index, flight.clone());
+                    flights.insert(index, flight.clone());
                     Ok(flight)
                 }
             }
@@ -339,16 +342,10 @@ impl Dash {
         };
         let decoded = self.decode(index).map(Arc::new);
         {
-            let mut state = self.state.lock().unwrap();
-            state.flights.remove(&index);
+            let mut flights = self.flights.lock().unwrap();
+            flights.remove(&index);
             if let Ok(pcm) = &decoded {
-                state.cache.insert(index, pcm.clone());
-                state.order.retain(|known| *known != index);
-                state.order.push_back(index);
-                while state.cache.values().map(|pcm| pcm.len()).sum::<usize>() > CACHE_BYTES && state.cache.len() > 1 {
-                    let Some(oldest) = state.order.pop_front() else { break };
-                    state.cache.remove(&oldest);
-                }
+                self.pcm.keep(self.id, index, pcm.clone());
             }
         }
         let (result, done) = &*flight;
@@ -363,8 +360,8 @@ impl Dash {
             return;
         }
         {
-            let state = self.state.lock().unwrap();
-            if state.cache.contains_key(&index) || state.flights.contains_key(&index) {
+            let flights = self.flights.lock().unwrap();
+            if flights.contains_key(&index) || self.pcm.contains(self.id, index) {
                 return;
             }
         }
@@ -372,12 +369,6 @@ impl Dash {
         let _ = std::thread::Builder::new().name("segment".into()).spawn(move || {
             let _ = this.segment(index);
         });
-    }
-
-    pub fn drop_cache(&self) {
-        let mut state = self.state.lock().unwrap();
-        state.cache.clear();
-        state.order.clear();
     }
 
     pub fn read(self: &Arc<Self>, mut start: u64, end: u64) -> Result<Vec<u8>> {
@@ -390,6 +381,7 @@ impl Dash {
             let byte = start - 44;
             let frame = byte / self.width;
             let index = self.starts.partition_point(|first| *first <= frame) - 1;
+            self.pcm.reading(self.id, index);
             let pcm = self.segment(index)?;
             // Playing forward reads the next fragment before it is needed.
             self.prefetch(index + 1);
@@ -413,6 +405,7 @@ pub struct Streams {
     client: Arc<Client>,
     account: Arc<Account>,
     assets: Arc<Mutex<Assets>>,
+    pcm: Arc<Pcm>,
     port: u16,
     stop: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -434,7 +427,7 @@ impl Streams {
                 let _ = std::thread::Builder::new().name("stream-client".into()).spawn(move || serve(connection, &assets));
             }
         })?;
-        Ok(Streams { client, account, assets, port, stop })
+        Ok(Streams { client, account, assets, pcm: Pcm::new(pcm::BUDGET), port, stop })
     }
 
     pub fn clear(&self) {
@@ -463,7 +456,7 @@ impl Streams {
         let mime = str_at(&raw, "manifestMimeType");
         if mime.contains("dash+xml") {
             let bits = bits.as_u64().filter(|bits| *bits > 0).ok_or_else(|| Failure::new("Tidal did not report the stream's bit depth."))?;
-            let asset = Dash::new(self.client.http().clone(), &data, bits as u32)?;
+            let asset = Dash::new(self.client.http().clone(), self.pcm.clone(), &data, bits as u32)?;
             let ticket = token_urlsafe(32);
             {
                 let mut assets = self.assets.lock().unwrap();
@@ -523,15 +516,11 @@ impl Streams {
     }
 }
 
-/// A returned URL remains usable across range reads and pauses. I evict
-/// decoded buffers, not the resource the player is still addressing.
+/// A returned URL remains usable across range reads and pauses: the decoded
+/// fragments leave by their budget, the stream only after an hour unread.
 fn trim(assets: &mut Assets) {
     let now = Instant::now();
     assets.entries.retain(|(_, accessed, _)| now.duration_since(*accessed) <= Duration::from_secs(3600));
-    let keep = assets.entries.len().saturating_sub(8);
-    for (_, _, asset) in &assets.entries[..keep] {
-        asset.drop_cache();
-    }
 }
 
 fn find_asset(assets: &Mutex<Assets>, ticket: &str) -> Option<Arc<Dash>> {
@@ -690,14 +679,10 @@ mod tests {
     /// fails at once (its address is refused before any connection).
     fn served(streams: &Streams, unread: &[usize]) -> (String, Arc<Dash>) {
         let segments = FRAMES.iter().enumerate().map(|(index, frames)| (format!("http://fragments.invalid/{index}"), *frames)).collect();
-        let asset = Dash::build(crate::client::http_client(), 44100, 16, 2, Vec::new(), segments).unwrap();
-        {
-            let mut state = asset.state.lock().unwrap();
-            for (index, frames) in FRAMES.iter().enumerate().filter(|(index, _)| !unread.contains(index)) {
-                let pcm = (0..frames * 4).map(|byte| (byte as usize * 7 + index * 13) as u8).collect::<Vec<u8>>();
-                state.cache.insert(index, Arc::new(pcm));
-                state.order.push_back(index);
-            }
+        let asset = Dash::build(crate::client::http_client(), streams.pcm.clone(), 44100, 16, 2, Vec::new(), segments).unwrap();
+        for (index, frames) in FRAMES.iter().enumerate().filter(|(index, _)| !unread.contains(index)) {
+            let pcm = (0..frames * 4).map(|byte| (byte as usize * 7 + index * 13) as u8).collect::<Vec<u8>>();
+            asset.pcm.keep(asset.id, index, Arc::new(pcm));
         }
         let ticket = token_urlsafe(32);
         streams.assets.lock().unwrap().entries.push((ticket.clone(), Instant::now(), asset.clone()));
@@ -781,6 +766,20 @@ mod tests {
         streams.clear();
         assert_eq!(refused(json!({"url": url, "offset": 0, "length": 10})).status, Some(404), "a cleared stream is gone");
         assert!(split(&fetched(&url, Some("bytes=0-9"))).0.starts_with("HTTP/1.1 404 Not Found"), "as over HTTP");
+        streams.close();
+    }
+
+    #[test]
+    fn every_stream_shares_one_budget_and_a_cleared_one_frees_its_audio() {
+        let folder = tempfile::tempdir().unwrap();
+        let streams = streams(folder.path());
+        let (first, second) = (served(&streams, &[]), served(&streams, &[]));
+        let one = FRAMES.iter().sum::<u64>() as usize * 4;
+        assert_eq!(streams.pcm.held(), one * 2);
+        assert!(read(&streams, &first.0, 0, 100).is_ok() && read(&streams, &second.0, 0, 100).is_ok());
+        drop((first, second));
+        streams.clear();
+        assert_eq!(streams.pcm.held(), 0);
         streams.close();
     }
 
