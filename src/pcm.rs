@@ -2,18 +2,19 @@
 //!
 //! A budget per stream multiplies with the queue: eight tracks at 64 MiB each
 //! held whole songs nobody was going to hear again. Here the oldest fragment
-//! of any stream leaves first. The fragment each recent stream is reading and
-//! the one after it always stay, so a small budget never makes the player
-//! fetch the same fragment twice, nor drops the start of a preloaded track.
+//! of any stream leaves first. The two streams read last, the one playing and
+//! the one preloaded behind it, always keep their start, the fragment being
+//! read and the one after it: a small budget never pushes out what is about to
+//! be heard, and going back to the start does not wait for the network.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 /// About three minutes of CD audio, or half a minute at 192 kHz and 24 bits.
 pub const BUDGET: usize = 32 * 1024 * 1024;
-/// Streams whose reading place is protected: the one playing, the one
-/// preloaded behind it, and one more for a skip.
-const READERS: usize = 3;
+/// Streams that keep their place: the one playing and the one preloaded. A
+/// third would spend a hi-res budget on a track that already ended.
+const READERS: usize = 2;
 
 struct Fragment {
     stream: u64,
@@ -47,7 +48,7 @@ impl Pcm {
         state.next_stream
     }
 
-    /// Notes where a stream is being read, which protects that fragment and the next.
+    /// Notes where a stream is being read, which protects its start, that fragment and the next.
     pub fn reading(&self, stream: u64, index: usize) {
         let mut state = self.state.lock().unwrap();
         state.readers.retain(|(known, _)| *known != stream);
@@ -77,7 +78,8 @@ impl Pcm {
         fragments.push_back(Fragment { stream, index, pcm });
         let mut held: usize = fragments.iter().map(|kept| kept.pcm.capacity()).sum();
         fragments.retain(|kept| {
-            let protected = readers.iter().any(|(reader, at)| *reader == kept.stream && (kept.index == *at || kept.index == at + 1));
+            let protected = readers.iter()
+                .any(|(reader, at)| *reader == kept.stream && (kept.index == 0 || kept.index == *at || kept.index == at + 1));
             if held <= self.budget || protected {
                 return true;
             }
@@ -141,12 +143,24 @@ mod tests {
     }
 
     #[test]
+    fn the_track_playing_keeps_its_start_when_another_is_preloaded() {
+        let pcm = Pcm::new(1000);
+        let (before, current, next) = (pcm.stream(), pcm.stream(), pcm.stream());
+        play(&pcm, before, 0..40, 100);
+        play(&pcm, current, 0..40, 100);
+        play(&pcm, next, 0..1, 100);
+        assert!(pcm.contains(current, 0) && !pcm.contains(current, 1));
+        assert!(!pcm.contains(before, 0), "a finished track keeps nothing");
+        assert_eq!(pcm.held(), 1000);
+    }
+
+    #[test]
     fn fragments_larger_than_the_budget_do_not_push_out_the_one_being_read() {
         let pcm = Pcm::new(1000);
         let stream = pcm.stream();
         play(&pcm, stream, 0..5, 4000);
         assert!(pcm.contains(stream, 4) && pcm.contains(stream, 5));
-        assert_eq!(pcm.held(), 8000, "only the place being read goes over");
+        assert_eq!(pcm.held(), 12000, "only the place being read and the start go over");
     }
 
     #[test]

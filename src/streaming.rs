@@ -784,6 +784,22 @@ mod tests {
     }
 
     #[test]
+    fn a_stream_keeps_the_fragments_around_the_place_it_is_read() {
+        // Nothing can be fetched here, so a fragment let go of fails to read.
+        let segments = (0..5).map(|index| (format!("http://fragments.invalid/{index}"), 1000)).collect();
+        let pcm = Pcm::new(5000);
+        let asset = Dash::build(crate::client::http_client(), pcm.clone(), 44100, 16, 2, Vec::new(), segments).unwrap();
+        let place = |index: u64| 44 + index * 4000;
+        for index in 0..4u64 {
+            pcm.keep(asset.id, index as usize, Arc::new(vec![index as u8; 4000]));
+            assert_eq!(asset.read(place(index), place(index) + 10).unwrap(), vec![index as u8; 10]);
+        }
+        pcm.keep(asset.id, 4, Arc::new(vec![4; 4000]));
+        assert!(asset.read(place(3), place(3) + 10).is_ok() && asset.read(place(0), place(0) + 10).is_ok());
+        assert!(asset.read(place(1), place(1) + 10).is_err(), "an old one left, and is asked for again");
+    }
+
+    #[test]
     fn a_fragment_that_cannot_be_read_fails_without_a_status_as_the_server_answers_nothing() {
         let folder = tempfile::tempdir().unwrap();
         let streams = streams(folder.path());
