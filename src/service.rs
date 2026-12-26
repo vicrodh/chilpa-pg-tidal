@@ -86,10 +86,14 @@ impl Service {
                 return Ok(json!({"protocol": 1, "capabilities": capabilities}));
             }
             "auth.status" => return Ok(self.account.status()),
-            "settings.open" | "auth.login" => return Ok(self.account.open(&self.locale())),
-            "settings.submit" => {
+            // Opening the page also asks about a code that waits, so it can end a sign-in.
+            "settings.open" | "auth.login" | "settings.submit" => {
                 let previous = self.client.user();
-                let answer = self.account.submit(params, &self.locale());
+                let submitted = method == "settings.submit";
+                let answer = if submitted { self.account.submit(params, &self.locale()) } else { self.account.open(&self.locale()) };
+                if !submitted && self.client.user() == previous {
+                    return Ok(answer);
+                }
                 self.cache.clear();
                 self.catalog.forget_playlists();
                 self.favorites.clear();

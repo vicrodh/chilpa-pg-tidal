@@ -73,15 +73,17 @@ with tempfile.TemporaryDirectory(prefix="chilpa-tidal-smoke-") as temporary:
         assert form["wizard"]["id"] == "browser" and not form["wizard"]["waiting"]
         first_link = form["links"][0]["url"]
         assert first_link.startswith("https://login.tidal.com/authorize?") and form["links"][0]["primary"]
+        assert not form["form"]["fields"]
+        assert [action["key"] for action in form["form"]["actions"]] == ["next", "device"]
+        form = call("settings.submit", {"revision": form["revision"], "action": "next"})["result"]
         assert form["form"]["fields"][0]["key"] == "redirect_url"
         assert form["form"]["fields"][0]["control"]["type"] == "text"
-        assert [action["key"] for action in form["form"]["actions"]] == ["finish", "restart", "device"]
-        assert len(form["content"]) == 3
+        assert [action["key"] for action in form["form"]["actions"]] == ["finish", "back"]
         form = call("settings.submit", {"revision": form["revision"], "action": "finish",
                                         "values": {"redirect_url": first_link}})["result"]
         assert "página para iniciar sesión" in form["notices"][0], form["notices"]
         form = call("settings.submit", {"revision": form["revision"], "action": "restart"})["result"]
-        assert form["links"][0]["url"] != first_link and not form["values"]["redirect_url"]
+        assert form["links"][0]["url"] != first_link and not form["values"]
         assert call("search", {"text": "fixture"})["error"]["code"] == -32001
         status = call("reporting.status")["result"]
         assert status["upstream_supported"] and status["pending"] == 0

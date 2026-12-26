@@ -1,6 +1,6 @@
 # Tidal for Chilpa
 
-Version 0.3.1 works with Chilpa 0.1.3 and later; deleting a playlist folder
+Version 0.3.2 works with Chilpa 0.1.3 and later; deleting a playlist folder
 from Chilpa needs Chilpa 0.1.5. On Windows, the tracks this plugin assembles
 itself (Max, and any FLAC that Tidal serves as DASH) need a Chilpa later than
 0.1.5, which reads them through the plugin's channel (`stream.read`). Chilpa
@@ -33,19 +33,21 @@ an account that was signed in stays signed in.
 
 Open the plugin's settings. Two ways are offered:
 
-- **In the browser (FLAC and Max).** Select Open Tidal sign-in, sign in and
-  approve access. A Chilpa that has its sign-in window (Linux with WebKitGTK)
-  opens the page there, stops at Tidal's return address and finishes the
-  sign-in by itself. Otherwise the page opens in the browser, and Tidal then
-  shows a page that may say Oops or stay blank; its address carries the
-  sign-in code. Copy that whole address from the address
-  bar, paste it in the settings page and select Finish sign-in. The page
-  explains which address it needs when a different one is pasted, and a bare
-  code is accepted too. Passwords stay in the browser.
-- **With a code (AAC only).** Select Sign in with a code instead, open
-  link.tidal.com with the code already filled in, approve access, and select Check
-  sign-in. Nothing is copied, but Tidal limits this kind of sign-in to AAC
-  320 kbps.
+- **With Open Tidal (FLAC and Max).** The settings page goes one step at a
+  time. A Chilpa that has its sign-in window opens Tidal there, stops at
+  Tidal's return address and continues by itself. Otherwise Tidal opens in the
+  browser and ends on a page that says "Page not found": the sign-in worked,
+  and the address of that page carries the code. The next step asks for that
+  whole address. It explains which one it needs when a different one is pasted,
+  and a bare code is accepted too. Passwords stay on Tidal's page.
+- **With a code (AAC only).** Select Use a code instead, open link.tidal.com
+  with the code already filled in and approve access; the page notices within
+  a few seconds. Nothing is copied, but Tidal limits this kind of sign-in to
+  AAC 320 kbps.
+
+After signing in, the page asks for the playback quality and points to the
+Plugin integration tab, where Chilpa chooses what the source adds to the
+library and Home.
 
 The browser sign-in uses PKCE with the same public application identity as
 python-tidal; the code sign-in uses its device identity. Tokens are stored in
