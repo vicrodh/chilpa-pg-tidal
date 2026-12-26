@@ -2,10 +2,12 @@
 //!
 //! I decode independent FLAC fragments to their original integer PCM samples
 //! and serve a virtual WAV. Its exact sample count makes any seek a direct
-//! segment read. No sample-rate conversion, gain, lossy encoding or persistent
-//! music file is involved. The host's usual preloader, decoder and casting
+//! segment read. AAC fragments stay AAC: they are served as a virtual M4A whose
+//! layout is as exact (`crate::aac`). No sample-rate conversion, gain, lossy
+//! encoding or persistent music file is involved. The host's usual preloader, decoder and casting
 //! proxy consume it.
 
+use crate::aac;
 use crate::account::Account;
 use crate::client::Client;
 use crate::flac;
@@ -26,8 +28,6 @@ use std::time::{Duration, Instant};
 const WINDOW: u64 = 512 * 1024;
 /// The most bytes one `stream.read` returns.
 const READ_MAX: u64 = 1024 * 1024;
-/// What a served stream is, over HTTP and through `stream.read`.
-const CONTENT_TYPE: &str = "audio/wav";
 
 pub fn stream_url(address: &str) -> Result<String> {
     let unsupported = || Failure::new("Tidal returned an unsupported streaming address.");
@@ -106,7 +106,14 @@ fn manifest(raw: &Value) -> Result<Vec<u8>> {
     Ok(data)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Codec {
+    Flac,
+    Aac,
+}
+
 struct Representation {
+    codec: Codec,
     rate: u32,
     init_url: String,
     segments: Vec<(String, u64)>,
@@ -133,17 +140,26 @@ fn dash(xml: &[u8], declared_rate: Option<u32>, bits: Option<i64>, require_timel
         .ok_or_else(|| Failure::new("No audio representation was returned."))?;
     let representation = local(adaptation, "Representation");
     let codecs = representation.and_then(|r| r.attribute("codecs")).or(adaptation.attribute("codecs")).unwrap_or("");
-    let Some(representation) = representation.filter(|_| codecs.to_lowercase().contains("flac")) else {
+    let named = codecs.to_lowercase();
+    let codec = if named.contains("flac") {
+        Some(Codec::Flac)
+    } else if named.trim() == "mp4a.40.2" {
+        Some(Codec::Aac)
+    } else {
+        None
+    };
+    let (Some(representation), Some(codec)) = (representation, codec) else {
         return Err(Failure::new(if require_timeline { "This segmented codec is unavailable. Choose FLAC quality." } else { "No supported audio representation was returned." }));
     };
     let rate_text = representation.attribute("audioSamplingRate").or(adaptation.attribute("audioSamplingRate"))
         .map(str::to_string).unwrap_or_else(|| declared_rate.unwrap_or(0).to_string());
     let rate: u32 = rate_text.trim().parse().map_err(|_| Failure::new("Invalid audio resolution."))?;
-    if !matches!(bits, Some(16 | 24 | 32)) || !(8000..=768000).contains(&rate) {
+    // A lossy stream has no bit depth to state.
+    if (codec == Codec::Flac && !matches!(bits, Some(16 | 24 | 32))) || !(8000..=768000).contains(&rate) {
         return Err(Failure::new("Invalid audio resolution."));
     }
     if !require_timeline {
-        return Ok(Representation { rate, init_url: String::new(), segments: Vec::new() });
+        return Ok(Representation { codec, rate, init_url: String::new(), segments: Vec::new() });
     }
     let unsupported = || Failure::new("Unsupported segmented audio manifest.");
     let segment = local(representation, "SegmentTemplate").or_else(|| local(adaptation, "SegmentTemplate")).ok_or_else(unsupported)?;
@@ -195,7 +211,7 @@ fn dash(xml: &[u8], declared_rate: Option<u32>, bits: Option<i64>, require_timel
     if segments.is_empty() {
         return Err(Failure::new("The audio timeline is empty."));
     }
-    Ok(Representation { rate, init_url, segments })
+    Ok(Representation { codec, rate, init_url, segments })
 }
 
 /// Inspect delivery metadata without opening a stream or decoding audio.
@@ -204,13 +220,13 @@ pub fn stream_format(raw: &Value) -> Result<Value> {
         return Err(Failure::new("This account only has a preview of this track."));
     }
     let data = manifest(raw)?;
-    let bits = at(raw, "bitDepth").clone();
+    let mut bits = at(raw, "bitDepth").clone();
     let mut rate = at(raw, "sampleRate").clone();
     let mime = str_at(raw, "manifestMimeType");
     let codec = if mime.contains("dash+xml") {
         let found = dash(&data, rate.as_u64().map(|r| r as u32), bits.as_i64(), false)?;
         rate = json!(found.rate);
-        "wav".to_string()
+        match found.codec { Codec::Flac => "wav", Codec::Aac => "m4a" }.to_string()
     } else if mime.contains("bts") || mime.contains("json") {
         let value: Value = serde_json::from_slice(&data).map_err(|_| Failure::new("Tidal returned an unsupported audio manifest."))?;
         if !matches!(at(&value, "encryptionType"), Value::Null) && at(&value, "encryptionType") != &json!("NONE") {
@@ -221,7 +237,31 @@ pub fn stream_format(raw: &Value) -> Result<Value> {
     } else {
         return Err(Failure::new("Tidal returned an unsupported audio manifest."));
     };
+    if codec == "m4a" {
+        bits = Value::Null;
+    }
     Ok(json!({"codec": codec, "bits": bits, "rate": rate}))
+}
+
+/// What the fragments of a stream hold, and what decoding one needs.
+enum Media {
+    Flac { header: Vec<u8>, bits: u32, channels: usize },
+    Aac(aac::Init),
+}
+
+/// The first and last fragments of an AAC stream, read at the same time.
+fn ends(http: &reqwest::blocking::Client, init: &aac::Init, segments: &[(String, u64)]) -> Result<(aac::Laid, Option<aac::Laid>)> {
+    /// Units a fragment may hold beyond its timeline: what an encoder adds.
+    const EXTRA: u64 = 8;
+    let read = |(address, samples): &(String, u64)| aac::lay(&fetch(http, address)?, init, samples.div_ceil(aac::UNIT) + EXTRA);
+    let [first, rest @ ..] = segments else { return Err(Failure::new("The audio timeline is empty.")) };
+    let Some(last) = rest.last() else { return Ok((read(first)?, None)) };
+    std::thread::scope(|scope| {
+        let last = scope.spawn(|| read(last));
+        let first = read(first)?;
+        let last = last.join().map_err(|_| Failure::new("The audio segment could not be read."))??;
+        Ok((first, Some(last)))
+    })
 }
 
 type Flight = Arc<(Mutex<Option<Result<Arc<Vec<u8>>>>>, Condvar)>;
@@ -229,11 +269,11 @@ type Flight = Arc<(Mutex<Option<Result<Arc<Vec<u8>>>>>, Condvar)>;
 pub struct Dash {
     http: reqwest::blocking::Client,
     pub rate: u32,
-    pub bits: u32,
-    channels: usize,
-    init: Vec<u8>,
+    media: Media,
+    /// Each fragment and the frames it holds: samples, or AAC access units.
     segments: Vec<(String, u64)>,
     starts: Vec<u64>,
+    /// The bytes of one frame in the file served.
     width: u64,
     header: Vec<u8>,
     pub length: u64,
@@ -250,17 +290,27 @@ impl Drop for Dash {
 }
 
 impl Dash {
-    pub fn new(http: reqwest::blocking::Client, pcm: Arc<Pcm>, xml: &[u8], bits: u32) -> Result<Arc<Dash>> {
+    pub fn new(http: reqwest::blocking::Client, pcm: Arc<Pcm>, xml: &[u8], bits: Option<u32>, declared_rate: Option<u32>) -> Result<Arc<Dash>> {
         if xml.len() > 2 * 1024 * 1024 {
             return Err(Failure::new("The audio manifest is too large."));
         }
-        let found = dash(xml, None, Some(i64::from(bits)), true)?;
-        let init = flac::metadata(&fetch(&http, &found.init_url)?)?;
-        let (channels, declared_bits, declared_rate) = flac::stream_info(&init).ok_or_else(|| Failure::new("Invalid FLAC initialization metadata."))?;
-        if declared_bits != bits || declared_rate != found.rate || !(1..=8).contains(&channels) {
-            return Err(Failure::new("The FLAC fragment does not match its sample timeline."));
-        }
-        let asset = Dash::build(http, pcm, found.rate, bits, channels, init, found.segments)?;
+        let found = dash(xml, declared_rate, bits.map(i64::from), true)?;
+        let init = fetch(&http, &found.init_url)?;
+        let asset = match found.codec {
+            Codec::Flac => {
+                let init = flac::metadata(&init)?;
+                let (channels, declared_bits, declared_rate) = flac::stream_info(&init).ok_or_else(|| Failure::new("Invalid FLAC initialization metadata."))?;
+                if Some(declared_bits) != bits || declared_rate != found.rate || !(1..=8).contains(&channels) {
+                    return Err(Failure::new("The FLAC fragment does not match its sample timeline."));
+                }
+                Dash::build(http, pcm, found.rate, declared_bits, channels, init, found.segments)?
+            }
+            Codec::Aac => {
+                let init = aac::init(&init, found.rate)?;
+                let (first, last) = ends(&http, &init, &found.segments)?;
+                Dash::build_aac(http, pcm, found.rate, init, found.segments, first, last)?
+            }
+        };
         // A stream whose first fragment cannot be read fails here, where the
         // host expects it, not halfway through its first read.
         asset.pcm.reading(asset.id, 0);
@@ -272,12 +322,7 @@ impl Dash {
     /// The virtual WAV over a checked fragment timeline; nothing is read yet.
     fn build(http: reqwest::blocking::Client, pcm: Arc<Pcm>, rate: u32, bits: u32, channels: usize, init: Vec<u8>,
         segments: Vec<(String, u64)>) -> Result<Arc<Dash>> {
-        let mut starts = Vec::with_capacity(segments.len());
-        let mut samples = 0u64;
-        for (_, frames) in &segments {
-            starts.push(samples);
-            samples += frames;
-        }
+        let samples: u64 = segments.iter().map(|(_, frames)| frames).sum();
         let width = (channels as u64) * u64::from(bits / 8);
         let size = samples * width;
         if size + 36 > 0xFFFF_FFFF {
@@ -296,20 +341,91 @@ impl Dash {
         header.extend_from_slice(&(bits as u16).to_le_bytes());
         header.extend_from_slice(b"data");
         header.extend_from_slice(&(size as u32).to_le_bytes());
+        Ok(Dash::laid(http, pcm, rate, Media::Flac { header: init, bits, channels }, segments, width, header))
+    }
+
+    /// The virtual M4A over a fragment timeline in samples. Its first and last
+    /// fragments are at hand: they state how many access units they hold,
+    /// which the timeline does not, for it leaves out what the encoder added.
+    /// `last` is none when the stream is a single fragment.
+    fn build_aac(http: reqwest::blocking::Client, pcm: Arc<Pcm>, rate: u32, init: aac::Init, segments: Vec<(String, u64)>,
+        first: aac::Laid, last: Option<aac::Laid>) -> Result<Arc<Dash>> {
+        let end = segments.len() - 1;
+        let mut units = Vec::with_capacity(segments.len());
+        for (index, (address, samples)) in segments.into_iter().enumerate() {
+            let count = match &last {
+                _ if index == 0 => first.units,
+                Some(last) if index == end => last.units,
+                _ if samples % aac::UNIT == 0 => samples / aac::UNIT,
+                _ => return Err(Failure::new("The stream has an invalid sample timeline.")),
+            };
+            units.push((address, count));
+        }
+        if last.is_some() && u64::from(first.last) != aac::UNIT {
+            return Err(Failure::new("The stream has an invalid sample timeline."));
+        }
+        let total: u64 = units.iter().map(|(_, units)| units).sum();
+        let samples = (total - 1) * aac::UNIT + u64::from(last.as_ref().unwrap_or(&first).last);
+        let header = aac::header(&init, rate, total, samples)?;
+        let width = init.slot() as u64;
+        let asset = Dash::laid(http, pcm, rate, Media::Aac(init), units, width, header);
+        asset.pcm.reading(asset.id, 0);
+        asset.pcm.keep(asset.id, 0, Arc::new(first.data));
+        if let Some(last) = last {
+            asset.pcm.keep(asset.id, end, Arc::new(last.data));
+        }
+        Ok(asset)
+    }
+
+    fn laid(http: reqwest::blocking::Client, pcm: Arc<Pcm>, rate: u32, media: Media, segments: Vec<(String, u64)>, width: u64,
+        header: Vec<u8>) -> Arc<Dash> {
+        let mut starts = Vec::with_capacity(segments.len());
+        let mut frames = 0u64;
+        for (_, count) in &segments {
+            starts.push(frames);
+            frames += count;
+        }
+        let length = header.len() as u64 + frames * width;
         let id = pcm.stream();
-        Ok(Arc::new(Dash { http, rate, bits, channels, init, segments, starts, width, header,
-            length: 44 + size, flights: Mutex::default(), pcm, id }))
+        Arc::new(Dash { http, rate, media, segments, starts, width, header, length, flights: Mutex::default(), pcm, id })
+    }
+
+    /// The media type of the file served.
+    fn content_type(&self) -> &'static str {
+        match self.media { Media::Flac { .. } => "audio/wav", Media::Aac(_) => "audio/mp4" }
+    }
+
+    /// What the file served is, as `resolve` states it.
+    fn format(&self) -> Value {
+        match self.media {
+            Media::Flac { bits, .. } => json!({"codec": "wav", "bits": bits, "rate": self.rate}),
+            Media::Aac(_) => json!({"codec": "m4a", "bits": null, "rate": self.rate}),
+        }
     }
 
     fn decode(&self, index: usize) -> Result<Vec<u8>> {
         let (address, frames) = &self.segments[index];
-        let mut data = self.init.clone();
-        data.extend_from_slice(&flac::payload(&fetch(&self.http, address)?)?);
-        let (pcm, channels) = flac::decode(data, self.bits, self.rate, *frames)?;
-        if channels != self.channels {
-            return Err(Failure::new("The stream changed its channel count."));
+        let fetched = fetch(&self.http, address)?;
+        match &self.media {
+            Media::Flac { header, bits, channels: expected } => {
+                let mut data = header.clone();
+                data.extend_from_slice(&flac::payload(&fetched)?);
+                let (pcm, channels) = flac::decode(data, *bits, self.rate, *frames)?;
+                if channels != *expected {
+                    return Err(Failure::new("The stream changed its channel count."));
+                }
+                Ok(pcm)
+            }
+            // The last fragment may end inside a unit.
+            Media::Aac(init) if index + 1 == self.segments.len() => {
+                let laid = aac::lay(&fetched, init, *frames)?;
+                if laid.units != *frames {
+                    return Err(Failure::new("The AAC fragment does not match its sample timeline."));
+                }
+                Ok(laid.data)
+            }
+            Media::Aac(init) => aac::units(&fetched, init, *frames),
         }
-        Ok(pcm)
     }
 
     /// One decoded fragment; a fragment already being fetched is waited for,
@@ -373,12 +489,13 @@ impl Dash {
 
     pub fn read(self: &Arc<Self>, mut start: u64, end: u64) -> Result<Vec<u8>> {
         let mut output = Vec::with_capacity((end - start) as usize);
-        if start < 44 {
-            output.extend_from_slice(&self.header[start as usize..end.min(44) as usize]);
-            start = 44;
+        let header = self.header.len() as u64;
+        if start < header {
+            output.extend_from_slice(&self.header[start as usize..end.min(header) as usize]);
+            start = header;
         }
         while start < end {
-            let byte = start - 44;
+            let byte = start - header;
             let frame = byte / self.width;
             let index = self.starts.partition_point(|first| *first <= frame) - 1;
             self.pcm.reading(self.id, index);
@@ -455,8 +572,8 @@ impl Streams {
                 "actual_product_id": raw.get("trackId").cloned().unwrap_or(json!(key))}});
         let mime = str_at(&raw, "manifestMimeType");
         if mime.contains("dash+xml") {
-            let bits = bits.as_u64().filter(|bits| *bits > 0).ok_or_else(|| Failure::new("Tidal did not report the stream's bit depth."))?;
-            let asset = Dash::new(self.client.http().clone(), self.pcm.clone(), &data, bits as u32)?;
+            let bits = bits.as_u64().filter(|bits| *bits > 0).map(|bits| bits as u32);
+            let asset = Dash::new(self.client.http().clone(), self.pcm.clone(), &data, bits, rate.as_u64().map(|rate| rate as u32))?;
             let ticket = token_urlsafe(32);
             {
                 let mut assets = self.assets.lock().unwrap();
@@ -464,7 +581,7 @@ impl Streams {
                 trim(&mut assets);
             }
             result["url"] = json!(format!("http://127.0.0.1:{}/{ticket}", self.port));
-            result["format"] = json!({"codec": "wav", "bits": asset.bits, "rate": asset.rate});
+            result["format"] = asset.format();
         } else if mime.contains("bts") || mime.contains("json") {
             let value: Value = serde_json::from_slice(&data).map_err(|_| Failure::new("Tidal returned an unsupported audio manifest."))?;
             if !matches!(at(&value, "encryptionType"), Value::Null) && at(&value, "encryptionType") != &json!("NONE") {
@@ -474,7 +591,9 @@ impl Streams {
                 .ok_or_else(|| Failure::new("No streaming address was returned."))?;
             let codec = text(at(&value, "codecs")).to_lowercase().split('.').next().unwrap_or("").to_string();
             result["url"] = json!(stream_url(&address)?);
-            result["format"] = json!({"codec": if codec == "mp4a" { "m4a".to_string() } else { codec }, "bits": bits, "rate": rate});
+            // Chilpa takes an m4a with a bit depth for ALAC.
+            result["format"] = if codec == "mp4a" { json!({"codec": "m4a", "bits": null, "rate": rate}) }
+                else { json!({"codec": codec, "bits": bits, "rate": rate}) };
         } else {
             return Err(Failure::new("Tidal returned an unsupported audio manifest."));
         }
@@ -511,7 +630,7 @@ impl Streams {
         } else {
             Vec::new()
         };
-        Ok(json!({"total": asset.length, "type": CONTENT_TYPE,
+        Ok(json!({"total": asset.length, "type": asset.content_type(),
             "data": base64::engine::general_purpose::STANDARD.encode(data)}))
     }
 }
@@ -596,8 +715,8 @@ fn serve(stream: TcpStream, assets: &Mutex<Assets>) {
         let first_end = end.min(start + WINDOW);
         let first = if head { Ok(Vec::new()) } else { asset.read(start, first_end) };
         let Ok(first) = first else { return };
-        let mut response = format!("HTTP/1.1 {}\r\nContent-Type: {CONTENT_TYPE}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\n",
-            if range.is_some() { "206 Partial Content" } else { "200 OK" }, end - start);
+        let mut response = format!("HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\n",
+            if range.is_some() { "206 Partial Content" } else { "200 OK" }, asset.content_type(), end - start);
         if range.is_some() {
             response.push_str(&format!("Content-Range: bytes {start}-{}/{}\r\n", end - 1, asset.length));
         }
@@ -709,7 +828,7 @@ mod tests {
     /// What `stream.read` returns: the stream's length and the bytes.
     fn read(streams: &Streams, url: &str, offset: u64, length: u64) -> Result<(u64, Vec<u8>)> {
         let answer = streams.read(&json!({"url": url, "offset": offset, "length": length}))?;
-        assert_eq!(answer["type"], CONTENT_TYPE);
+        assert_eq!(answer["type"], "audio/wav");
         let data = base64::engine::general_purpose::STANDARD.decode(answer["data"].as_str().unwrap()).unwrap();
         Ok((answer["total"].as_u64().unwrap(), data))
     }
@@ -809,6 +928,61 @@ mod tests {
         let failed = read(&streams, &url, second - 10, 100).unwrap_err();
         assert_eq!((failed.code, failed.status), (-32000, None));
         assert!(fetched(&url, Some(&format!("bytes={}-{}", second - 10, second + 89))).is_empty());
+        streams.close();
+    }
+
+    const AAC_MANIFEST: &[u8] = br#"<MPD xmlns="urn:mpeg:dash:schema:mpd:2011"><Period><AdaptationSet contentType="audio" mimeType="audio/mp4">
+        <Representation id="0" codecs="mp4a.40.2" bandwidth="321000" audioSamplingRate="44100">
+        <SegmentTemplate timescale="44100" initialization="https://sp-ad-cf.audio.tidal.com/init.mp4" media="https://sp-ad-cf.audio.tidal.com/$Number$.mp4" startNumber="1">
+        <SegmentTimeline><S d="176128" r="1"/><S d="1000"/></SegmentTimeline></SegmentTemplate></Representation></AdaptationSet></Period></MPD>"#;
+
+    #[test]
+    fn a_segmented_aac_stream_is_accepted_and_said_to_be_aac() {
+        let found = dash(AAC_MANIFEST, None, None, true).unwrap();
+        assert_eq!((found.codec, found.rate, found.segments.len()), (Codec::Aac, 44100, 3));
+        let raw = |mime: &str, manifest: &[u8]| json!({"manifestMimeType": mime, "bitDepth": 16, "sampleRate": 44100,
+            "manifest": base64::engine::general_purpose::STANDARD.encode(manifest)});
+        let aac = json!({"codec": "m4a", "bits": null, "rate": 44100});
+        assert_eq!(stream_format(&raw("application/dash+xml", AAC_MANIFEST)).unwrap(), aac);
+        let direct = br#"{"mimeType":"audio/mp4","codecs":"mp4a.40.2","encryptionType":"NONE","urls":[]}"#;
+        assert_eq!(stream_format(&raw("application/vnd.tidal.bts", direct)).unwrap(), aac, "a bit depth would make it ALAC");
+        let protected = String::from_utf8(AAC_MANIFEST.to_vec()).unwrap().replace("<Representation", "<ContentProtection/><Representation");
+        assert!(dash(protected.as_bytes(), None, None, true).is_err_and(|error| error.to_string().contains("DRM")));
+        let other = String::from_utf8(AAC_MANIFEST.to_vec()).unwrap().replace("mp4a.40.2", "ec-3");
+        assert!(dash(other.as_bytes(), None, None, true).is_err());
+    }
+
+    #[test]
+    fn a_segmented_aac_stream_is_served_as_one_m4a() {
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/aac");
+        let reference: Value = serde_json::from_slice(&std::fs::read(fixtures.join("aac.json")).unwrap()).unwrap();
+        let init = aac::init(&std::fs::read(fixtures.join("init.mp4")).unwrap(), 44100).unwrap();
+        let durations: Vec<u64> = reference["durations"].as_array().unwrap().iter().map(|d| d.as_u64().unwrap()).collect();
+        let folder = tempfile::tempdir().unwrap();
+        let streams = streams(folder.path());
+        let addresses = || durations.iter().map(|duration| ("http://fragments.invalid/x".to_string(), *duration)).collect::<Vec<_>>();
+        let laid: Vec<aac::Laid> = (1..=durations.len())
+            .map(|index| aac::lay(&std::fs::read(fixtures.join(format!("{index}.mp4"))).unwrap(), &init, 60).unwrap()).collect();
+        let (first, last) = (laid[0].clone(), laid[laid.len() - 1].clone());
+        assert_eq!(first.units, durations[0] / aac::UNIT + 1, "the encoder's own unit is not in the timeline");
+        let asset = Dash::build_aac(crate::client::http_client(), streams.pcm.clone(), 44100, init, addresses(), first.clone(), Some(last.clone())).unwrap();
+        for (index, laid) in laid.iter().enumerate().skip(1) {
+            asset.pcm.keep(asset.id, index, Arc::new(laid.data.clone()));
+        }
+        let units: Vec<Vec<u8>> = laid.into_iter().map(|laid| laid.data).collect();
+        streams.assets.lock().unwrap().entries.push(("aac".into(), Instant::now(), asset.clone()));
+        let url = format!("http://127.0.0.1:{}/aac", streams.port);
+        let (head, whole) = split(&fetched(&url, None));
+        assert!(head.contains("Content-Type: audio/mp4"), "{head}");
+        assert_eq!(whole.len() as u64, asset.length);
+        assert_eq!(whole, [asset.header.clone(), units.concat()].concat());
+        let answer = streams.read(&json!({"url": url, "offset": 100, "length": 50_000})).unwrap();
+        assert_eq!((answer["type"].as_str(), answer["total"].as_u64()), (Some("audio/mp4"), Some(asset.length)));
+        assert_eq!(base64::engine::general_purpose::STANDARD.decode(answer["data"].as_str().unwrap()).unwrap(), whole[100..50_100]);
+        let mut uneven = addresses();
+        uneven[1].1 += 1;
+        let init = aac::init(&std::fs::read(fixtures.join("init.mp4")).unwrap(), 44100).unwrap();
+        assert!(Dash::build_aac(crate::client::http_client(), streams.pcm.clone(), 44100, init, uneven, first, Some(last)).is_err());
         streams.close();
     }
 }

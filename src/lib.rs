@@ -1,5 +1,6 @@
 //! Tidal for Chilpa: a process plugin that answers the host's JSON-RPC calls.
 
+pub mod aac;
 pub mod account;
 pub mod catalog;
 pub mod client;

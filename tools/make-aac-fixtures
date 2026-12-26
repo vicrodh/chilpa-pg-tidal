@@ -1,0 +1,39 @@
+#!/usr/bin/env python3
+"""Write the segmented AAC the layout tests read, with a reference of its units.
+
+ffmpeg makes the DASH stream; the reference is the same stream copied to ADTS,
+where every access unit states its own size, so the plugin's reading of the
+MP4 boxes is checked against another container.
+"""
+import hashlib
+import json
+import pathlib
+import re
+import subprocess
+import tempfile
+
+out = pathlib.Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "aac"
+out.mkdir(parents=True, exist_ok=True)
+with tempfile.TemporaryDirectory() as temporary:
+    folder = pathlib.Path(temporary)
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "sine=440:duration=2.5:sample_rate=44100",
+                    "-f", "lavfi", "-i", "anoisesrc=d=2.5:c=pink:r=44100:a=0.3:seed=7", "-filter_complex", "[0][1]amerge=inputs=2",
+                    "-c:a", "aac", "-b:a", "128k", "-f", "dash", "-seg_duration", "1", "-use_template", "1", "-use_timeline", "1",
+                    "-init_seg_name", "init.mp4", "-media_seg_name", "$Number$.mp4", "stream.mpd"], cwd=folder, check=True)
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", "stream.mpd", "-c", "copy", "-f", "adts", "stream.aac"], cwd=folder, check=True)
+    adts, units, position = (folder / "stream.aac").read_bytes(), [], 0
+    while position < len(adts):
+        head = adts[position:position + 7]
+        size = (head[3] & 3) << 11 | head[4] << 3 | head[5] >> 5
+        units.append(adts[position + (7 if head[1] & 1 else 9):position + size])
+        position += size
+    durations = []
+    for found in re.findall(r"<S ([^>]*)/>", (folder / "stream.mpd").read_text()):
+        entry = dict(re.findall(r'(\w+)="(\d+)"', found))
+        durations += [int(entry["d"])] * (int(entry.get("r", 0)) + 1)
+    names = ["init.mp4"] + [f"{index + 1}.mp4" for index in range(len(durations))]
+    for name in names:
+        (out / name).write_bytes((folder / name).read_bytes())
+(out / "aac.json").write_text(json.dumps({"rate": 44100, "channels": 2, "durations": durations,
+    "units": [{"size": len(unit), "sha256": hashlib.sha256(unit).hexdigest()} for unit in units]}, indent=1) + "\n")
+print(len(units), "units in", durations)

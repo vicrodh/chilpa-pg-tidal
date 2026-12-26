@@ -80,8 +80,9 @@ Choose Max, FLAC or AAC in the settings. The actual resolution comes from each
 stream. For clear FLAC DASH, the plugin serves the original integer samples as
 a ranged virtual WAV on 127.0.0.1; decoded fragments stay in bounded memory
 (64 MiB per stream, the 8 most recent streams) and the next fragment is read
-while the current one plays. Provider normalization uses Chilpa's single gain
-stage. Casting uses Chilpa's receiver proxy, not a provider Connect
+while the current one plays. Clear AAC DASH is served the same way as a virtual
+M4A that carries the provider's AAC unchanged. Provider normalization uses
+Chilpa's single gain stage. Casting uses Chilpa's receiver proxy, not a provider Connect
 implementation. DRM-protected streams are not decrypted.
 
 Saved tracks, saved albums and opened album pages (`album.get`) carry composers
