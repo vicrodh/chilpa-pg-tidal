@@ -143,7 +143,7 @@ fn dash(xml: &[u8], declared_rate: Option<u32>, bits: Option<i64>, require_timel
     let named = codecs.to_lowercase();
     let codec = if named.contains("flac") {
         Some(Codec::Flac)
-    } else if named.trim() == "mp4a.40.2" {
+    } else if matches!(named.trim(), "mp4a.40.2" | "mp4a.40.5" | "mp4a.40.29") {
         Some(Codec::Aac)
     } else {
         None
@@ -214,7 +214,8 @@ fn dash(xml: &[u8], declared_rate: Option<u32>, bits: Option<i64>, require_timel
     Ok(Representation { codec, rate, init_url, segments })
 }
 
-/// Inspect delivery metadata without opening a stream or decoding audio.
+/// Inspect delivery metadata without opening a stream or decoding audio. The
+/// codec is the provider's, not the one it is served in.
 pub fn stream_format(raw: &Value) -> Result<Value> {
     if at(raw, "assetPresentation").as_str().unwrap_or("FULL") != "FULL" {
         return Err(Failure::new("This account only has a preview of this track."));
@@ -226,7 +227,7 @@ pub fn stream_format(raw: &Value) -> Result<Value> {
     let codec = if mime.contains("dash+xml") {
         let found = dash(&data, rate.as_u64().map(|r| r as u32), bits.as_i64(), false)?;
         rate = json!(found.rate);
-        match found.codec { Codec::Flac => "wav", Codec::Aac => "m4a" }.to_string()
+        match found.codec { Codec::Flac => "flac", Codec::Aac => "m4a" }.to_string()
     } else if mime.contains("bts") || mime.contains("json") {
         let value: Value = serde_json::from_slice(&data).map_err(|_| Failure::new("Tidal returned an unsupported audio manifest."))?;
         if !matches!(at(&value, "encryptionType"), Value::Null) && at(&value, "encryptionType") != &json!("NONE") {
@@ -253,7 +254,7 @@ enum Media {
 fn ends(http: &reqwest::blocking::Client, init: &aac::Init, segments: &[(String, u64)]) -> Result<(aac::Laid, Option<aac::Laid>)> {
     /// Units a fragment may hold beyond its timeline: what an encoder adds.
     const EXTRA: u64 = 8;
-    let read = |(address, samples): &(String, u64)| aac::lay(&fetch(http, address)?, init, samples.div_ceil(aac::UNIT) + EXTRA);
+    let read = |(address, samples): &(String, u64)| aac::lay(&fetch(http, address)?, init, samples.div_ceil(init.unit) + EXTRA);
     let [first, rest @ ..] = segments else { return Err(Failure::new("The audio timeline is empty.")) };
     let Some(last) = rest.last() else { return Ok((read(first)?, None)) };
     std::thread::scope(|scope| {
@@ -350,22 +351,22 @@ impl Dash {
     /// `last` is none when the stream is a single fragment.
     fn build_aac(http: reqwest::blocking::Client, pcm: Arc<Pcm>, rate: u32, init: aac::Init, segments: Vec<(String, u64)>,
         first: aac::Laid, last: Option<aac::Laid>) -> Result<Arc<Dash>> {
-        let end = segments.len() - 1;
+        let (end, unit) = (segments.len() - 1, init.unit);
         let mut units = Vec::with_capacity(segments.len());
         for (index, (address, samples)) in segments.into_iter().enumerate() {
             let count = match &last {
                 _ if index == 0 => first.units,
                 Some(last) if index == end => last.units,
-                _ if samples % aac::UNIT == 0 => samples / aac::UNIT,
+                _ if samples % unit == 0 => samples / unit,
                 _ => return Err(Failure::new("The stream has an invalid sample timeline.")),
             };
             units.push((address, count));
         }
-        if last.is_some() && u64::from(first.last) != aac::UNIT {
+        if last.is_some() && u64::from(first.last) != unit {
             return Err(Failure::new("The stream has an invalid sample timeline."));
         }
         let total: u64 = units.iter().map(|(_, units)| units).sum();
-        let samples = (total - 1) * aac::UNIT + u64::from(last.as_ref().unwrap_or(&first).last);
+        let samples = (total - 1) * unit + u64::from(last.as_ref().unwrap_or(&first).last);
         let header = aac::header(&init, rate, total, samples)?;
         let width = init.slot() as u64;
         let asset = Dash::laid(http, pcm, rate, Media::Aac(init), units, width, header);
@@ -393,6 +394,11 @@ impl Dash {
     /// The media type of the file served.
     fn content_type(&self) -> &'static str {
         match self.media { Media::Flac { .. } => "audio/wav", Media::Aac(_) => "audio/mp4" }
+    }
+
+    /// What the provider sent, which a WAV made here does not say.
+    fn source(&self) -> &'static str {
+        match self.media { Media::Flac { .. } => "flac", Media::Aac(_) => "aac" }
     }
 
     /// What the file served is, as `resolve` states it.
@@ -582,6 +588,7 @@ impl Streams {
             }
             result["url"] = json!(format!("http://127.0.0.1:{}/{ticket}", self.port));
             result["format"] = asset.format();
+            result["format"]["source_codec"] = json!(asset.source());
         } else if mime.contains("bts") || mime.contains("json") {
             let value: Value = serde_json::from_slice(&data).map_err(|_| Failure::new("Tidal returned an unsupported audio manifest."))?;
             if !matches!(at(&value, "encryptionType"), Value::Null) && at(&value, "encryptionType") != &json!("NONE") {
@@ -594,6 +601,7 @@ impl Streams {
             // Chilpa takes an m4a with a bit depth for ALAC.
             result["format"] = if codec == "mp4a" { json!({"codec": "m4a", "bits": null, "rate": rate}) }
                 else { json!({"codec": codec, "bits": bits, "rate": rate}) };
+            result["format"]["source_codec"] = json!(if codec == "mp4a" { "aac" } else { codec.as_str() });
         } else {
             return Err(Failure::new("Tidal returned an unsupported audio manifest."));
         }
@@ -948,6 +956,13 @@ mod tests {
         assert_eq!(stream_format(&raw("application/vnd.tidal.bts", direct)).unwrap(), aac, "a bit depth would make it ALAC");
         let protected = String::from_utf8(AAC_MANIFEST.to_vec()).unwrap().replace("<Representation", "<ContentProtection/><Representation");
         assert!(dash(protected.as_bytes(), None, None, true).is_err_and(|error| error.to_string().contains("DRM")));
+        for named in ["mp4a.40.5", "mp4a.40.29"] {
+            let halved = String::from_utf8(AAC_MANIFEST.to_vec()).unwrap().replace("mp4a.40.2", named);
+            assert_eq!(dash(halved.as_bytes(), None, None, true).unwrap().codec, Codec::Aac, "{named}");
+            assert_eq!(stream_format(&raw("application/dash+xml", halved.as_bytes())).unwrap(), aac);
+        }
+        let flac = String::from_utf8(AAC_MANIFEST.to_vec()).unwrap().replace("mp4a.40.2", "flac");
+        assert_eq!(stream_format(&raw("application/dash+xml", flac.as_bytes())).unwrap(), json!({"codec": "flac", "bits": 16, "rate": 44100}));
         let other = String::from_utf8(AAC_MANIFEST.to_vec()).unwrap().replace("mp4a.40.2", "ec-3");
         assert!(dash(other.as_bytes(), None, None, true).is_err());
     }
@@ -964,7 +979,7 @@ mod tests {
         let laid: Vec<aac::Laid> = (1..=durations.len())
             .map(|index| aac::lay(&std::fs::read(fixtures.join(format!("{index}.mp4"))).unwrap(), &init, 60).unwrap()).collect();
         let (first, last) = (laid[0].clone(), laid[laid.len() - 1].clone());
-        assert_eq!(first.units, durations[0] / aac::UNIT + 1, "the encoder's own unit is not in the timeline");
+        assert_eq!(first.units, durations[0] / 1024 + 1, "the encoder's own unit is not in the timeline");
         let asset = Dash::build_aac(crate::client::http_client(), streams.pcm.clone(), 44100, init, addresses(), first.clone(), Some(last.clone())).unwrap();
         for (index, laid) in laid.iter().enumerate().skip(1) {
             asset.pcm.keep(asset.id, index, Arc::new(laid.data.clone()));
@@ -974,6 +989,7 @@ mod tests {
         let url = format!("http://127.0.0.1:{}/aac", streams.port);
         let (head, whole) = split(&fetched(&url, None));
         assert!(head.contains("Content-Type: audio/mp4"), "{head}");
+        assert_eq!(asset.source(), "aac");
         assert_eq!(whole.len() as u64, asset.length);
         assert_eq!(whole, [asset.header.clone(), units.concat()].concat());
         let answer = streams.read(&json!({"url": url, "offset": 100, "length": 50_000})).unwrap();

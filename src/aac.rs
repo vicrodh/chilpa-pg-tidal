@@ -1,4 +1,4 @@
-//! Clear AAC-LC fragments from fragmented MP4, laid out as one plain M4A.
+//! Clear AAC fragments from fragmented MP4, laid out as one plain M4A.
 //!
 //! A segmented stream does not say how many bytes its fragments take, and a
 //! player that opens fragmented MP4 walks every fragment before the first
@@ -10,8 +10,9 @@
 
 use crate::state::{Failure, Result};
 
-/// Samples per channel in one AAC-LC access unit.
-pub const UNIT: u64 = 1024;
+/// Samples per channel an access unit codes. HE-AAC plays twice as many: it
+/// codes at half its rate ([`Init::unit`]).
+const CODED: u64 = 1024;
 /// The most bytes one channel takes in an access unit: 6144 bits.
 const CHANNEL_MAX: usize = 768;
 
@@ -21,6 +22,10 @@ pub struct Init {
     /// The sample description box, exactly as the provider wrote it.
     stsd: Vec<u8>,
     pub channels: usize,
+    /// Samples per channel an access unit lasts, at the rate of the stream.
+    pub unit: u64,
+    /// The ticks a second of its boxes, and the rate of the stream.
+    clock: (u32, u32),
     track: u32,
     default_duration: u32,
     default_size: u32,
@@ -38,6 +43,13 @@ pub struct Laid {
 }
 
 impl Init {
+    /// A length its boxes state, in samples.
+    fn samples(&self, ticks: u32) -> Option<u32> {
+        let scaled = u64::from(ticks) * u64::from(self.clock.1);
+        let whole = scaled % u64::from(self.clock.0) == 0;
+        whole.then(|| u32::try_from(scaled / u64::from(self.clock.0)).ok()).flatten()
+    }
+
     /// The bytes every access unit takes in the file served.
     pub fn slot(&self) -> usize {
         self.channels * CHANNEL_MAX
@@ -87,6 +99,41 @@ fn child<'a>(data: &'a [u8], kind: &[u8]) -> Result<Atom<'a>> {
     atoms(data)?.into_iter().find(|atom| atom.kind == kind).ok_or_else(invalid)
 }
 
+/// The rate the access units are coded at, as the sample entry's decoder
+/// configuration states it: half the one heard for HE-AAC.
+fn coded_rate(entry: &[u8]) -> Option<u32> {
+    const RATES: [u32; 13] = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350];
+    // Descriptors nest: ES (3), decoder (4), its configuration (5). Each
+    // states its length in up to four bytes of seven bits.
+    fn inside(data: &[u8], tag: u8) -> Option<&[u8]> {
+        let mut at = 0;
+        while *data.get(at)? != tag {
+            let (length, start) = length(data, at + 1)?;
+            at = start + length;
+        }
+        let (length, start) = length(data, at + 1)?;
+        data.get(start..start.checked_add(length)?)
+    }
+    fn length(data: &[u8], mut at: usize) -> Option<(usize, usize)> {
+        let mut length = 0;
+        for _ in 0..4 {
+            let byte = *data.get(at)?;
+            (length, at) = (length << 7 | usize::from(byte & 0x7f), at + 1);
+            if byte & 0x80 == 0 { break; }
+        }
+        Some((length, at))
+    }
+    let esds = child(entry.get(28..)?, b"esds").ok()?.body;
+    let stream = inside(esds.get(4..)?, 3)?;
+    let flags = *stream.get(2)?;
+    let mut at = 3 + if flags & 0x80 != 0 { 2 } else { 0 };
+    if flags & 0x40 != 0 { at += 1 + usize::from(*stream.get(at)?); }
+    if flags & 0x20 != 0 { at += 2; }
+    let config = inside(inside(stream.get(at..)?, 4)?.get(13..)?, 5)?;
+    // Five bits of object type, four of rate.
+    RATES.get(usize::from((config.first()? & 7) << 1 | config.get(1)? >> 7)).copied()
+}
+
 /// Reads the init segment of a stream sampled at `rate`.
 pub fn init(data: &[u8], rate: u32) -> Result<Init> {
     let moov = child(data, b"moov")?.body;
@@ -102,8 +149,16 @@ pub fn init(data: &[u8], rate: u32) -> Result<Init> {
         return Err(invalid());
     }
     let channels = usize::from(u16::from_be_bytes([body[16], body[17]]));
-    if !(1..=8).contains(&channels) || u32_at(body, 24)? >> 16 != rate {
+    let (stated, coded) = (u32_at(body, 24)? >> 16, coded_rate(body).unwrap_or(rate));
+    // The entry of HE-AAC may state either of its rates.
+    if !(1..=8).contains(&channels) || (stated != rate && stated != coded) || (coded != rate && coded * 2 != rate) {
         return Err(Failure::new("The AAC stream does not match its manifest."));
+    }
+    let unit = CODED * u64::from(rate / coded);
+    let mdhd = child(child(trak, b"mdia")?.body, b"mdhd")?.body;
+    let ticks = u32_at(mdhd, if mdhd.first() == Some(&1) { 20 } else { 12 })?;
+    if ticks == 0 {
+        return Err(invalid());
     }
     let track = trak_id(child(trak, b"tkhd")?.body)?;
     // The defaults a fragment falls back to when it does not state its own.
@@ -119,11 +174,11 @@ pub fn init(data: &[u8], rate: u32) -> Result<Init> {
         // One edit that starts a little into the track; any other says nothing about priming.
         let wide = elst.body.first() == Some(&1);
         match (u32_at(elst.body, 4)?, u32_at(elst.body, if wide { 20 } else { 12 })?) {
-            (1, start) if u64::from(start) <= 8 * UNIT => Ok(start),
+            (1, start) => u32::try_from(u64::from(start) * u64::from(rate) / u64::from(ticks)).ok().filter(|start| u64::from(*start) <= 8 * unit).ok_or_else(invalid),
             _ => Err(invalid()),
         }
     }).unwrap_or(0);
-    Ok(Init { stsd: stsd.whole.to_vec(), channels, track, default_duration, default_size, priming })
+    Ok(Init { stsd: stsd.whole.to_vec(), channels, unit, clock: (ticks, rate), track, default_duration, default_size, priming })
 }
 
 fn trak_id(tkhd: &[u8]) -> Result<u32> {
@@ -137,7 +192,7 @@ fn mismatch() -> Failure {
 /// The `expected` access units of a fragment that is not the last one.
 pub fn units(segment: &[u8], init: &Init, expected: u64) -> Result<Vec<u8>> {
     let laid = lay(segment, init, expected)?;
-    if laid.units != expected || u64::from(laid.last) != UNIT {
+    if laid.units != expected || u64::from(laid.last) != init.unit {
         return Err(mismatch());
     }
     Ok(laid.data)
@@ -173,7 +228,7 @@ pub fn lay(segment: &[u8], init: &Init, limit: u64) -> Result<Laid> {
             }
             let mut position = None;
             for trun in parts.iter().filter(|atom| atom.kind == b"trun") {
-                position = Some(run(segment, moof.start, trun.body, (duration, size), position, init.slot(), limit, &mut laid)?);
+                position = Some(run(segment, moof.start, trun.body, (duration, size), position, init, limit, &mut laid)?);
             }
         }
     }
@@ -185,8 +240,9 @@ pub fn lay(segment: &[u8], init: &Init, limit: u64) -> Result<Laid> {
 
 /// Copies one run of units; gives back where the next run starts.
 #[allow(clippy::too_many_arguments)]
-fn run(segment: &[u8], moof: usize, trun: &[u8], defaults: (u32, u32), follows: Option<usize>, slot: usize, limit: u64,
+fn run(segment: &[u8], moof: usize, trun: &[u8], defaults: (u32, u32), follows: Option<usize>, init: &Init, limit: u64,
     laid: &mut Laid) -> Result<usize> {
+    let slot = init.slot();
     let (flags, count) = (u32_at(trun, 0)?, u32_at(trun, 4)?);
     let mut at = 8;
     let mut position = follows;
@@ -213,8 +269,9 @@ fn run(segment: &[u8], moof: usize, trun: &[u8], defaults: (u32, u32), follows: 
         at += if flags & 0x800 != 0 { 4 } else { 0 };
         let size = size as usize;
         // Nothing may follow a unit cut short: it ends the track.
-        let follows_short = laid.units > 0 && u64::from(laid.last) != UNIT;
-        if size == 0 || size > slot || !(1..=UNIT).contains(&u64::from(duration)) || follows_short || laid.units == limit {
+        let follows_short = laid.units > 0 && u64::from(laid.last) != init.unit;
+        let duration = init.samples(duration).unwrap_or(0);
+        if size == 0 || size > slot || !(1..=init.unit).contains(&u64::from(duration)) || follows_short || laid.units == limit {
             return Err(mismatch());
         }
         let end = position.checked_add(size).ok_or_else(invalid)?;
@@ -250,7 +307,7 @@ pub fn header(init: &Init, rate: u32, units: u64, samples: u64) -> Result<Vec<u8
     let duration = u32::try_from(samples).map_err(|_| too_long())?;
     let slot = init.slot() as u32;
     let media = units.checked_mul(u64::from(slot)).and_then(|size| u32::try_from(size + 8).ok()).ok_or_else(too_long)?;
-    let last = samples.checked_sub((units - 1) * UNIT).filter(|last| (1..=UNIT).contains(last)).ok_or_else(invalid)? as u32;
+    let last = samples.checked_sub((units - 1) * init.unit).filter(|last| (1..=init.unit).contains(last)).ok_or_else(invalid)? as u32;
     const MATRIX: [u32; 9] = [0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x4000_0000];
 
     let ftyp = boxed(b"ftyp", &[b"M4A ", &words(&[0]), b"M4A mp42isom"]);
@@ -263,12 +320,12 @@ pub fn header(init: &Init, rate: u32, units: u64, samples: u64) -> Result<Vec<u8
     let hdlr = boxed(b"hdlr", &[&words(&[0, 0]), b"soun", &words(&[0, 0, 0]), b"\0"]);
     let smhd = boxed(b"smhd", &[&words(&[0, 0])]);
     let dinf = boxed(b"dinf", &[&boxed(b"dref", &[&words(&[0, 1]), &boxed(b"url ", &[&words(&[1])])])]);
-    let stts = if last == UNIT as u32 {
-        boxed(b"stts", &[&words(&[0, 1, count, UNIT as u32])])
+    let stts = if last == init.unit as u32 {
+        boxed(b"stts", &[&words(&[0, 1, count, init.unit as u32])])
     } else if count == 1 {
         boxed(b"stts", &[&words(&[0, 1, 1, last])])
     } else {
-        boxed(b"stts", &[&words(&[0, 2, count - 1, UNIT as u32, 1, last])])
+        boxed(b"stts", &[&words(&[0, 2, count - 1, init.unit as u32, 1, last])])
     };
     let stsc = boxed(b"stsc", &[&words(&[0, 1, 1, count, 1])]);
     let stsz = boxed(b"stsz", &[&words(&[0, slot, count])]);

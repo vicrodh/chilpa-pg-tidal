@@ -1,6 +1,6 @@
 # Tidal for Chilpa
 
-Version 0.3.2 works with Chilpa 0.1.3 and later; deleting a playlist folder
+Version 0.3.3 works with Chilpa 0.1.3 and later; deleting a playlist folder
 from Chilpa needs Chilpa 0.1.5. On Windows, the tracks this plugin assembles
 itself (Max, and any FLAC that Tidal serves as DASH) need a Chilpa later than
 0.1.5, which reads them through the plugin's channel (`stream.read`). Chilpa
@@ -83,7 +83,9 @@ stream. For clear FLAC DASH, the plugin serves the original integer samples as
 a ranged virtual WAV on 127.0.0.1; decoded fragments stay in bounded memory
 (64 MiB per stream, the 8 most recent streams) and the next fragment is read
 while the current one plays. Clear AAC DASH is served the same way as a virtual
-M4A that carries the provider's AAC unchanged. Provider normalization uses
+M4A that carries the provider's AAC unchanged. Tracks that Tidal only has as
+HE-AAC (96 kbps) need Chilpa 0.1.7: an earlier one plays them at half their
+rate, or says that the device does not take it. Provider normalization uses
 Chilpa's single gain stage. Casting uses Chilpa's receiver proxy, not a provider Connect
 implementation. DRM-protected streams are not decrypted.
 

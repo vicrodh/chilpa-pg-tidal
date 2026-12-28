@@ -23,7 +23,7 @@ fn every_unit_is_the_one_another_container_states() {
     for index in 0..durations.len() {
         laid.extend(aac::lay(&segment(index), &init, 60).unwrap().data);
     }
-    assert_eq!(aac::units(&segment(1), &init, durations[1] / aac::UNIT).unwrap().len() as u64, durations[1] / aac::UNIT * 1536);
+    assert_eq!(aac::units(&segment(1), &init, durations[1] / 1024).unwrap().len() as u64, durations[1] / 1024 * 1536);
     let units = reference["units"].as_array().unwrap();
     assert_eq!(laid.len(), units.len() * init.slot());
     for (index, (slot, unit)) in laid.chunks(init.slot()).zip(units).enumerate() {
@@ -54,7 +54,7 @@ fn a_fragment_that_is_not_the_one_expected_is_refused() {
     let whole = segment(0);
     let count = aac::lay(&whole, &init, 60).unwrap().units;
     let end = aac::lay(&segment(2), &init, 60).unwrap();
-    assert!(u64::from(end.last) < aac::UNIT && aac::units(&segment(2), &init, end.units).is_err(), "only the last may end short");
+    assert!(u64::from(end.last) < 1024 && aac::units(&segment(2), &init, end.units).is_err(), "only the last may end short");
     for expected in [count - 1, count + 1] {
         assert!(aac::units(&whole, &init, expected).is_err());
     }
@@ -68,4 +68,36 @@ fn a_fragment_that_is_not_the_one_expected_is_refused() {
     let mut protected = data.clone();
     protected[encrypted..encrypted + 4].copy_from_slice(b"enca");
     assert!(aac::init(&protected, 44100).unwrap_err().to_string().contains("DRM"));
+}
+
+/// HE-AAC codes at half the rate it plays at, so each unit lasts twice as long.
+#[test]
+fn units_coded_at_half_the_rate_last_twice_as_long() {
+    let folder = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/he-aac");
+    let read = |name: &str| std::fs::read(folder.join(name)).unwrap();
+    let data = read("init.mp4");
+    let init = aac::init(&data, 44100).unwrap();
+    assert_eq!((init.unit, init.slot()), (2048, 1536));
+    assert!(aac::init(&data, 88200).is_err() && aac::init(&data, 48000).is_err());
+    let laid: Vec<aac::Laid> = ["1.mp4", "2.mp4", "3.mp4"].iter().map(|name| aac::lay(&read(name), &init, 60).unwrap()).collect();
+    assert_eq!(laid.iter().map(|laid| laid.units).sum::<u64>(), 65);
+    assert!(laid.iter().all(|laid| laid.last == 2048));
+    let mut whole = aac::header(&init, 44100, 65, 65 * 2048).unwrap();
+    whole.extend(laid.iter().flat_map(|laid| laid.data.clone()));
+    if let Some(out) = std::env::var_os("HE_AAC_OUT") { std::fs::write(out, &whole).unwrap(); }
+
+    // The same stream with a clock at the rate it is coded at.
+    let halved = |data: &[u8], kind: &[u8; 4], at: usize| {
+        let mut data = data.to_vec();
+        let start = data.windows(4).position(|window| window == kind).unwrap() + 4 + at;
+        let value = u32::from_be_bytes(data[start..start + 4].try_into().unwrap());
+        data[start..start + 4].copy_from_slice(&(value / 2).to_be_bytes());
+        data
+    };
+    let slow = aac::init(&halved(&data, b"mdhd", 12), 44100).unwrap();
+    assert_eq!(slow.unit, 2048);
+    assert!(aac::lay(&read("1.mp4"), &slow, 60).is_err(), "units twice as long as they can be");
+    let first = halved(&read("1.mp4"), b"tfhd", 8);
+    let same = aac::lay(&first, &slow, 60).unwrap();
+    assert_eq!((same.units, same.last, same.data), (laid[0].units, laid[0].last, laid[0].data.clone()));
 }
