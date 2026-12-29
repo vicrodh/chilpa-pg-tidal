@@ -302,7 +302,14 @@ impl Catalog {
         let (mut album_card, mut rows) = (record_card(&raw, "album", ""), rows);
         if let Some(credits) = &self.credits {
             credits.enrich_album(&key, &mut album_card, &mut rows, &user);
+            if !truthy(at(&album_card, "genres")) {
+                if let Some(names) = credits.metadata.genres(&user, &key).filter(|names| !names.is_empty()) {
+                    album_card["genre"] = json!(names.join(", "));
+                    album_card["genres"] = json!(names);
+                }
+            }
         }
+        crate::works::apply(&mut album_card, &mut rows);
         // After the credits, which find a track by its bare reference.
         let rows = track_context(rows, &format!("album:{key}"));
         let total = rows.len();

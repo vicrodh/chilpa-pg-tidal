@@ -1,0 +1,346 @@
+# Composers of the classical tradition, from the table of Chilpa's library: name|alias|alias.
+Hildegard von Bingen|Hildegard of Bingen
+Léonin|Leoninus
+Pérotin|Perotinus
+Philippe de Vitry
+Guillaume de Machaut|Machaut
+Francesco Landini
+Johannes Ciconia
+John Dunstaple|John Dunstable
+Guillaume Du Fay|Guillaume Dufay|Dufay
+Gilles Binchois
+Johannes Ockeghem|Ockeghem
+Antoine Busnois
+Josquin des Prez|Josquin Desprez|Josquin
+Heinrich Isaac
+Pierre de La Rue
+Jacob Obrecht
+Jean Mouton
+Clément Janequin
+John Taverner
+Adrian Willaert
+Nicolas Gombert
+Cristóbal de Morales
+Thomas Tallis|Tallis
+Jacques Arcadelt
+Antonio de Cabezón
+Jacobus Clemens non Papa|Clemens non Papa
+John Sheppard
+Cipriano de Rore
+Philippe de Monte
+Giovanni Pierluigi da Palestrina|Palestrina
+Francisco Guerrero
+Orlande de Lassus|Orlando di Lasso|Orlando Lasso|Roland de Lassus|Lassus
+Andrea Gabrieli
+Giaches de Wert
+William Byrd|Byrd
+Tomás Luis de Victoria|Tomas Luis de Victoria
+Luca Marenzio
+Giovanni Gabrieli
+Alonso Lobo
+Thomas Morley
+Jan Pieterszoon Sweelinck|Sweelinck
+John Dowland|Dowland
+Hans Leo Hassler
+Carlo Gesualdo|Gesualdo
+Michael Praetorius|Praetorius
+Thomas Tomkins
+John Wilbye
+Thomas Weelkes
+Orlando Gibbons
+Claudio Monteverdi|Monteverdi
+Girolamo Frescobaldi|Frescobaldi
+Heinrich Schütz|Heinrich Schutz|Schütz
+Johann Hermann Schein
+Samuel Scheidt
+Francesco Cavalli
+Giacomo Carissimi
+Johann Jakob Froberger|Froberger
+Barbara Strozzi
+Matthew Locke
+Louis Couperin
+Giovanni Legrenzi
+Jean-Henri d'Anglebert
+Jean-Baptiste Lully|Lully|Giovanni Battista Lulli
+Dieterich Buxtehude|Dietrich Buxtehude|Buxtehude
+Alessandro Stradella
+Johann Christoph Bach
+Marc-Antoine Charpentier|Charpentier
+Heinrich Ignaz Franz Biber|Heinrich Ignaz Franz von Biber|Biber
+John Blow
+Johann Pachelbel|Pachelbel
+Arcangelo Corelli|Corelli
+Georg Muffat
+Agostino Steffani
+Vincent Lübeck
+Marin Marais
+Michel Richard Delalande|Michel-Richard de Lalande
+Henry Purcell|Purcell
+Alessandro Scarlatti
+André Campra
+Johann Kuhnau
+Georg Böhm
+Nicolaus Bruhns
+François Couperin
+Antonio Caldara
+Tomaso Albinoni|Albinoni
+Antoine Forqueray
+Jacques-Martin Hotteterre
+Johann Ludwig Bach
+Manuel de Sumaya|Manuel de Zumaya
+Antonio Vivaldi|Vivaldi
+Jan Dismas Zelenka|Zelenka
+Georg Philipp Telemann|Telemann
+Jean-Philippe Rameau|Rameau
+Christoph Graupner
+Johann David Heinichen
+Francesco Durante
+Johann Sebastian Bach|J.S. Bach|J. S. Bach|JS Bach|Bach, Johann Sebastian
+George Frideric Handel|Georg Friedrich Händel|Georg Friedrich Handel|George Frederick Handel|Handel|Händel
+Domenico Scarlatti
+Benedetto Marcello
+Nicola Porpora
+Francesco Geminiani
+Sylvius Leopold Weiss
+Johann Friedrich Fasch
+Francesco Maria Veracini
+Joseph Bodin de Boismortier|Boismortier
+Giuseppe Tartini|Tartini
+Leonardo Leo
+Pietro Locatelli|Pietro Antonio Locatelli
+Johann Joachim Quantz
+Jean-Marie Leclair
+Johann Adolph Hasse
+Johann Gottlieb Graun
+Carl Heinrich Graun
+Giovanni Battista Pergolesi|Pergolesi
+Wilhelm Friedemann Bach|W.F. Bach|W. F. Bach|WF Bach
+Carl Philipp Emanuel Bach|C.P.E. Bach|C. P. E. Bach|CPE Bach
+Christoph Willibald Gluck|Gluck
+Johann Stamitz
+Leopold Mozart
+Carl Friedrich Abel
+Joseph Haydn|Franz Joseph Haydn|Haydn
+François-Joseph Gossec
+Johann Christian Bach|J.C. Bach|J. C. Bach|JC Bach
+Johann Georg Albrechtsberger
+Michael Haydn|Johann Michael Haydn
+Josef Mysliveček
+Johann Baptist Wanhal|Johann Baptist Vanhal
+Carl Ditters von Dittersdorf
+Giovanni Paisiello
+Luigi Boccherini|Boccherini
+Carl Stamitz
+Joseph Bologne, Chevalier de Saint-Georges|Chevalier de Saint-Georges
+Domenico Cimarosa|Cimarosa
+Antonio Salieri|Salieri
+Muzio Clementi|Clementi
+Wolfgang Amadeus Mozart|W.A. Mozart|W. A. Mozart|Mozart
+Ignaz Pleyel
+Luigi Cherubini|Cherubini
+Jan Ladislav Dussek
+Franz Xaver Süssmayr
+Ludwig van Beethoven|Beethoven|L. van Beethoven
+Anton Reicha
+Fernando Sor
+Johann Nepomuk Hummel|Hummel
+Mauro Giuliani
+Ferdinand Ries
+John Field
+Niccolò Paganini|Niccolo Paganini|Paganini
+Louis Spohr|Spohr
+Carl Maria von Weber|Weber
+Carl Czerny|Czerny
+Giacomo Meyerbeer|Meyerbeer
+Gioachino Rossini|Gioacchino Rossini|Rossini
+Franz Schubert|Schubert
+Gaetano Donizetti|Donizetti
+Vincenzo Bellini|Bellini
+Hector Berlioz|Berlioz
+Mikhail Glinka|Glinka
+Fanny Mendelssohn|Fanny Hensel
+Felix Mendelssohn|Felix Mendelssohn Bartholdy|Mendelssohn
+Frédéric Chopin|Frederic Chopin|Fryderyk Chopin|Chopin
+Robert Schumann|Schumann
+Otto Nicolai
+Franz Liszt|Liszt Ferenc|Liszt
+Richard Wagner|Wagner
+Giuseppe Verdi|Verdi
+Charles-Valentin Alkan|Alkan
+Charles Gounod|Gounod
+Clara Schumann|Clara Wieck
+Jacques Offenbach|Offenbach
+Henri Vieuxtemps
+César Franck|Cesar Franck
+Joachim Raff
+Édouard Lalo|Edouard Lalo|Lalo
+Bedřich Smetana|Bedrich Smetana|Smetana
+Anton Bruckner|Bruckner
+Johann Strauss II|Johann Strauss Jr.|Johann Strauss (Sohn)
+Anton Rubinstein
+Louis Moreau Gottschalk|Gottschalk
+Karl Goldmark
+Alexander Borodin|Borodin
+Johannes Brahms|Brahms
+Amilcare Ponchielli|Ponchielli
+Camille Saint-Saëns|Camille Saint-Saens|Saint-Saëns
+César Cui
+Henryk Wieniawski|Wieniawski
+Léo Delibes|Leo Delibes|Delibes
+Mily Balakirev|Balakirev
+Georges Bizet|Bizet
+Max Bruch|Bruch
+Modest Mussorgsky|Modest Mussorgski|Modest Moussorgsky|Mussorgsky
+Pyotr Ilyich Tchaikovsky|Peter Ilyich Tchaikovsky|Piotr Ilyich Tchaikovsky|Pjotr Iljitsch Tschaikowski|Tchaikovsky
+Antonín Dvořák|Antonin Dvorak|Dvořák|Dvorak
+Emmanuel Chabrier|Chabrier
+Arthur Sullivan
+Jules Massenet|Massenet
+Arrigo Boito
+Edvard Grieg|Grieg
+Nikolai Rimsky-Korsakov|Nikolay Rimsky-Korsakov|Rimsky-Korsakov
+Charles-Marie Widor|Widor
+Pablo de Sarasate|Sarasate
+Gabriel Fauré|Gabriel Faure|Fauré
+Hubert Parry
+Henri Duparc
+Vincent d'Indy
+Charles Villiers Stanford
+Engelbert Humperdinck
+Ernest Chausson|Chausson
+Edward Elgar|Elgar
+Ruggero Leoncavallo|Leoncavallo
+Giacomo Puccini|Puccini
+Eugène Ysaÿe|Ysaÿe
+Hugo Wolf
+Gustav Mahler|Mahler
+Isaac Albéniz|Isaac Albeniz|Albéniz
+Edward MacDowell
+Frederick Delius|Delius
+Pietro Mascagni|Mascagni
+Richard Strauss
+Ricardo Castro
+Jean Sibelius|Sibelius
+Carl Nielsen|Nielsen
+Alexander Glazunov|Glazunov
+Paul Dukas|Dukas
+Francesco Cilea
+Enrique Granados|Granados
+Amy Beach
+Umberto Giordano
+Juventino Rosas
+Leopold Godowsky|Godowsky
+Alexander Scriabin|Alexander Skryabin|Scriabin
+Sergei Rachmaninoff|Sergei Rachmaninov|Sergej Rachmaninow|Serge Rachmaninoff|Rachmaninoff|Rachmaninov
+Max Reger|Reger
+Ernő Dohnányi|Ernst von Dohnányi|Erno Dohnanyi
+Nikolai Medtner|Nikolay Medtner|Medtner
+Leoš Janáček|Leos Janacek|Janáček|Janacek
+Claude Debussy|Debussy
+Erik Satie|Satie
+Ferruccio Busoni|Busoni
+Albert Roussel
+Alexander Zemlinsky|Alexander von Zemlinsky
+Ralph Vaughan Williams|Vaughan Williams
+Gustav Holst|Holst
+Arnold Schoenberg|Arnold Schönberg|Schoenberg|Schönberg
+Charles Ives|Ives
+Maurice Ravel|Ravel
+Reinhold Glière|Reinhold Gliere
+Manuel de Falla|Falla
+Ottorino Respighi|Respighi
+Ernest Bloch
+Béla Bartók|Bela Bartok|Bartók|Bartok
+George Enescu|George Enesco|Enescu
+Zoltán Kodály|Zoltan Kodaly|Kodály|Kodaly
+Igor Stravinsky|Igor Strawinsky|Stravinsky
+Karol Szymanowski|Szymanowski
+Joaquín Turina|Joaquin Turina|Turina
+Manuel M. Ponce|Manuel María Ponce|Manuel Maria Ponce
+Anton Webern|Anton von Webern|Webern
+Edgard Varèse|Edgard Varese|Varèse
+Alban Berg
+Heitor Villa-Lobos|Villa-Lobos
+Nadia Boulanger
+Bohuslav Martinů|Bohuslav Martinu|Martinů
+Frank Martin
+Jacques Ibert|Ibert
+Sergei Prokofiev|Sergey Prokofiev|Serge Prokofieff|Sergej Prokofjew|Prokofiev
+Arthur Honegger|Honegger
+Darius Milhaud|Milhaud
+Lili Boulanger
+Federico Mompou|Mompou
+Paul Hindemith|Hindemith
+Carl Orff|Orff
+Erich Wolfgang Korngold|Korngold
+George Gershwin|Gershwin
+Hanns Eisler
+Francis Poulenc|Poulenc
+Silvestre Revueltas|Revueltas
+Carlos Chávez|Carlos Chavez
+Kurt Weill|Weill
+Aaron Copland|Copland
+Joaquín Rodrigo|Joaquin Rodrigo|Rodrigo
+William Walton
+Aram Khachaturian|Aram Chatschaturjan|Khachaturian
+Dmitri Shostakovich|Dmitry Shostakovich|Dmitri Schostakowitsch|Shostakovich
+Olivier Messiaen|Messiaen
+Samuel Barber|Barber
+Blas Galindo
+Gian Carlo Menotti|Menotti
+José Pablo Moncayo|Jose Pablo Moncayo
+John Cage
+Benjamin Britten|Britten
+Witold Lutosławski|Witold Lutoslawski|Lutosławski
+Alberto Ginastera|Ginastera
+Leonard Bernstein|Bernstein
+Astor Piazzolla|Piazzolla
+Iannis Xenakis|Xenakis
+György Ligeti|Gyorgy Ligeti|Ligeti
+Luigi Nono
+Pierre Boulez|Boulez
+Luciano Berio|Berio
+Hans Werner Henze|Henze
+Morton Feldman|Feldman
+Karlheinz Stockhausen|Stockhausen
+George Crumb
+Toru Takemitsu|Tōru Takemitsu|Takemitsu
+Mauricio Kagel
+Sofia Gubaidulina|Gubaidulina
+Henryk Górecki|Henryk Mikołaj Górecki|Henryk Gorecki|Górecki
+Krzysztof Penderecki|Penderecki
+Alfred Schnittke|Schnittke
+Harrison Birtwistle
+Peter Maxwell Davies
+Arvo Pärt|Arvo Part|Pärt
+Terry Riley
+Giya Kancheli
+Steve Reich
+Philip Glass
+Valentin Silvestrov
+John Corigliano
+Louis Andriessen
+Jonathan Harvey
+Gavin Bryars
+Morten Lauridsen
+John Tavener
+Michael Nyman
+Karl Jenkins
+Pēteris Vasks|Peteris Vasks
+John Adams
+Arturo Márquez|Arturo Marquez
+Joe Hisaishi|Hisaishi|久石譲
+Kaija Saariaho
+Wolfgang Rihm
+Ludovico Einaudi
+Tan Dun
+Magnus Lindberg
+Esa-Pekka Salonen
+Osvaldo Golijov
+Unsuk Chin
+Gabriela Ortiz
+Max Richter
+Jóhann Jóhannsson|Johann Johannsson
+Eric Whitacre
+Thomas Adès|Thomas Ades
+Hildur Guðnadóttir|Hildur Gudnadottir|Hildur Gudnadóttir

@@ -25,3 +25,4 @@ pub mod reporting;
 pub mod service;
 pub mod state;
 pub mod streaming;
+pub mod works;
