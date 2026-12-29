@@ -369,13 +369,19 @@ pub fn pairs(params: &Value) -> Vec<(String, String)> {
         })).collect()).unwrap_or_default()
 }
 
+/// A client that trusts the system's certificates. Where none can be read, it
+/// trusts Mozilla's, which this plugin carries: openSUSE keeps its own in a
+/// folder that Chilpa 0.1.6 and earlier do not show to a plugin.
 pub fn http_client() -> reqwest::blocking::Client {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    reqwest::blocking::Client::builder()
+    let options = || reqwest::blocking::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(8))
-        .timeout(Duration::from_secs(30))
-        .build()
-        .expect("the HTTP client starts")
+        .timeout(Duration::from_secs(30));
+    options().build().or_else(|_| {
+        let roots = webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter()
+            .filter_map(|root| reqwest::Certificate::from_der(root).ok());
+        options().tls_certs_only(roots).build()
+    }).expect("the HTTP client starts")
 }
