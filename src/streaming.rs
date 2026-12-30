@@ -234,8 +234,10 @@ pub fn stream_format(raw: &Value) -> Result<Value> {
     let mut bits = at(raw, "bitDepth").clone();
     let mut rate = at(raw, "sampleRate").clone();
     let mime = str_at(raw, "manifestMimeType");
+    let mut kbps = None;
     let codec = if mime.contains("dash+xml") {
         let found = dash(&data, rate.as_u64().map(|r| r as u32), bits.as_i64(), false)?;
+        kbps = found.kbps;
         rate = json!(found.rate);
         match found.codec { Codec::Flac => "flac", Codec::Aac => "m4a" }.to_string()
     } else if mime.contains("bts") || mime.contains("json") {
@@ -251,7 +253,9 @@ pub fn stream_format(raw: &Value) -> Result<Value> {
     if codec == "m4a" {
         bits = Value::Null;
     }
-    Ok(json!({"codec": codec, "bits": bits, "rate": rate}))
+    let mut format = json!({"codec": codec, "bits": bits, "rate": rate});
+    if let (true, Some(kbps)) = (codec == "m4a", kbps) { format["bitrate_kbps"] = json!(kbps); }
+    Ok(format)
 }
 
 /// What the fragments of a stream hold, and what decoding one needs.
@@ -967,7 +971,8 @@ mod tests {
         let raw = |mime: &str, manifest: &[u8]| json!({"manifestMimeType": mime, "bitDepth": 16, "sampleRate": 44100,
             "manifest": base64::engine::general_purpose::STANDARD.encode(manifest)});
         let aac = json!({"codec": "m4a", "bits": null, "rate": 44100});
-        assert_eq!(stream_format(&raw("application/dash+xml", AAC_MANIFEST)).unwrap(), aac);
+        let segmented = json!({"codec": "m4a", "bits": null, "rate": 44100, "bitrate_kbps": 320});
+        assert_eq!(stream_format(&raw("application/dash+xml", AAC_MANIFEST)).unwrap(), segmented);
         let direct = br#"{"mimeType":"audio/mp4","codecs":"mp4a.40.2","encryptionType":"NONE","urls":[]}"#;
         assert_eq!(stream_format(&raw("application/vnd.tidal.bts", direct)).unwrap(), aac, "a bit depth would make it ALAC");
         let protected = String::from_utf8(AAC_MANIFEST.to_vec()).unwrap().replace("<Representation", "<ContentProtection/><Representation");
@@ -975,7 +980,7 @@ mod tests {
         for named in ["mp4a.40.5", "mp4a.40.29"] {
             let halved = String::from_utf8(AAC_MANIFEST.to_vec()).unwrap().replace("mp4a.40.2", named);
             assert_eq!(dash(halved.as_bytes(), None, None, true).unwrap().codec, Codec::Aac, "{named}");
-            assert_eq!(stream_format(&raw("application/dash+xml", halved.as_bytes())).unwrap(), aac);
+            assert_eq!(stream_format(&raw("application/dash+xml", halved.as_bytes())).unwrap(), segmented);
         }
         let flac = String::from_utf8(AAC_MANIFEST.to_vec()).unwrap().replace("mp4a.40.2", "flac");
         assert_eq!(stream_format(&raw("application/dash+xml", flac.as_bytes())).unwrap(), json!({"codec": "flac", "bits": 16, "rate": 44100}));
