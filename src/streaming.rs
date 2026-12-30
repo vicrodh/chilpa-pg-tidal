@@ -117,6 +117,8 @@ struct Representation {
     rate: u32,
     init_url: String,
     segments: Vec<(String, u64)>,
+    /// The bitrate the manifest states, in kbps.
+    kbps: Option<u64>,
 }
 
 fn local<'a>(node: roxmltree::Node<'a, 'a>, name: &str) -> Option<roxmltree::Node<'a, 'a>> {
@@ -158,8 +160,9 @@ fn dash(xml: &[u8], declared_rate: Option<u32>, bits: Option<i64>, require_timel
     if (codec == Codec::Flac && !matches!(bits, Some(16 | 24 | 32))) || !(8000..=768000).contains(&rate) {
         return Err(Failure::new("Invalid audio resolution."));
     }
+    let kbps = representation.attribute("bandwidth").and_then(|stated| stated.trim().parse().ok()).and_then(nominal_kbps);
     if !require_timeline {
-        return Ok(Representation { codec, rate, init_url: String::new(), segments: Vec::new() });
+        return Ok(Representation { codec, rate, init_url: String::new(), segments: Vec::new(), kbps });
     }
     let unsupported = || Failure::new("Unsupported segmented audio manifest.");
     let segment = local(representation, "SegmentTemplate").or_else(|| local(adaptation, "SegmentTemplate")).ok_or_else(unsupported)?;
@@ -211,7 +214,14 @@ fn dash(xml: &[u8], declared_rate: Option<u32>, bits: Option<i64>, require_timel
     if segments.is_empty() {
         return Err(Failure::new("The audio timeline is empty."));
     }
-    Ok(Representation { codec, rate, init_url, segments })
+    Ok(Representation { codec, rate, init_url, segments, kbps })
+}
+
+/// A manifest's bandwidth as the bitrate an encoder is set to: it states a
+/// little more than that, 321 for 320.
+fn nominal_kbps(bandwidth: u64) -> Option<u64> {
+    let kbps = (bandwidth + 500) / 1000;
+    [64, 96, 128, 160, 192, 256, 320].into_iter().find(|usual| kbps.abs_diff(*usual) * 50 <= *usual).or(Some(kbps)).filter(|kbps| *kbps > 0)
 }
 
 /// Inspect delivery metadata without opening a stream or decoding audio. The
@@ -589,6 +599,10 @@ impl Streams {
             result["url"] = json!(format!("http://127.0.0.1:{}/{ticket}", self.port));
             result["format"] = asset.format();
             result["format"]["source_codec"] = json!(asset.source());
+            if asset.source() == "aac" {
+                let stated = dash(&data, rate.as_u64().map(|rate| rate as u32), None, false)?.kbps;
+                if let Some(kbps) = stated { result["format"]["bitrate_kbps"] = json!(kbps); }
+            }
         } else if mime.contains("bts") || mime.contains("json") {
             let value: Value = serde_json::from_slice(&data).map_err(|_| Failure::new("Tidal returned an unsupported audio manifest."))?;
             if !matches!(at(&value, "encryptionType"), Value::Null) && at(&value, "encryptionType") != &json!("NONE") {
@@ -948,6 +962,8 @@ mod tests {
     fn a_segmented_aac_stream_is_accepted_and_said_to_be_aac() {
         let found = dash(AAC_MANIFEST, None, None, true).unwrap();
         assert_eq!((found.codec, found.rate, found.segments.len()), (Codec::Aac, 44100, 3));
+        assert_eq!(found.kbps, Some(320));
+        assert_eq!([96_000, 97_000, 110_000, 0].map(nominal_kbps), [Some(96), Some(96), Some(110), None]);
         let raw = |mime: &str, manifest: &[u8]| json!({"manifestMimeType": mime, "bitDepth": 16, "sampleRate": 44100,
             "manifest": base64::engine::general_purpose::STANDARD.encode(manifest)});
         let aac = json!({"codec": "m4a", "bits": null, "rate": 44100});
