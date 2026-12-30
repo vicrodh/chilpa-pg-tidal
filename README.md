@@ -1,6 +1,6 @@
 # Tidal for Chilpa
 
-Version 0.3.4 works with Chilpa 0.1.3 and later; deleting a playlist folder
+Version 0.3.5 works with Chilpa 0.1.3 and later; deleting a playlist folder
 from Chilpa needs Chilpa 0.1.5. On Windows, the tracks this plugin assembles
 itself (Max, and any FLAC that Tidal serves as DASH) need a Chilpa later than
 0.1.5, which reads them through the plugin's channel (`stream.read`). Chilpa
